@@ -12,7 +12,7 @@
 
 ## 当前进度
 
-已完成可本地跑通的最小闭环：SVG 约束、`Model.predict()`、模板后端、本地评估代理、验证集、栅格转 SVG、扩散后端、模拟提交。本机已安装 torch / diffusers，并已放入 `weights/sd-turbo` 的 fp16 推理权重。`backend=auto` 会走本地扩散出图。
+Phase 0–2、5 已基本完成：工程骨架、SVG 约束与渲染、`Model.predict()` / CLI、栅格转 SVG。Phase 3、4、6、7、8 推进中：本地评估、扩散出图、候选筛选、自建验证集、Kaggle 离线提交仍在收口。`backend=auto` 在本地已有扩散权重且安装了 torch / diffusers 时走出图；否则回退到模板后端，保证接口可离线运行。
 
 ## 环境
 
@@ -31,7 +31,22 @@ pip install -r requirements-ml.txt
 python scripts/download_weights.py --model sd-turbo
 ```
 
-`scripts/download_weights.py` 只用于开发阶段下载公开权重，默认只拉取推理需要的 fp16 文件，并优先走 ModelScope。推理代码不会联网拉取模型。完整快照可用 `--full`。
+如需本地评估模型（CLIP 审美、线性头、PaliGemma OCR/VQA）：
+
+```bash
+python scripts/download_weights.py --eval
+python scripts/download_weights.py --eval-model clip
+python scripts/download_weights.py --eval-model aesthetic
+python scripts/download_weights.py --eval-model paligemma
+```
+
+评估权重写入：
+
+- `weights/clip-vit-large-patch14`
+- `weights/aesthetic/sac+logos+ava1-l14-linearMSE.pth`
+- `weights/paligemma2-10b-mix-448`
+
+`scripts/download_weights.py` 只用于开发阶段下载公开权重，默认只拉取推理需要的 fp16 文件，并优先走 ModelScope。推理代码不会联网拉取模型。完整快照可用 `--full`。PaliGemma 2 在 Hugging Face 上需要接受许可；也可 `--source modelscope`。
 
 ## 本地推理
 
@@ -55,10 +70,20 @@ python scripts/eval.py \
 ## 模拟提交
 
 ```bash
-python scripts/mock_submit.py --backend template
+python scripts/mock_submit.py --backend template --candidates 2
 ```
 
-Kaggle 提交草稿见 `notebooks/submission.ipynb`。评分时关闭互联网，并把权重放到 `/kaggle/input` 或 `PICGEN_WEIGHTS`。
+脚本会优先探测并调用环境中的 `kaggle_evaluation.test(Model)`；若辅助包不存在，则按官方接口做本地模拟：无参构造 `Model()`、对每条描述调用 `predict()`、校验 SVG，并写出 `submission.csv`（`id,svg`）与汇总。
+
+## Kaggle 离线提交
+
+提交 Notebook 见 `notebooks/submission.ipynb`。评分时关闭互联网，并挂载：
+
+1. 依赖 wheel Dataset，Notebook 内执行 `pip install --no-index --find-links /kaggle/input/picgen-wheels ...`（也可用 `PICGEN_WHEELHOUSE`）。
+2. 源码 Dataset 或工作目录中的 `src/`，通过 `PICGEN_SRC` 或 `/kaggle/input/picgen-src/src` 导入。
+3. 权重 Dataset，设置 `PICGEN_WEIGHTS=/kaggle/input/picgen-weights`，或把快照放到 `/kaggle/input/.../sd-turbo`。
+
+Notebook 保持 `HF_HUB_OFFLINE=1` 等离线开关，默认 `candidates=2`，并调用 `kaggle_evaluation.test(Model)`。缺少扩散权重时会打印明确警告；将 `STRICT_WEIGHTS = True` 或环境变量 `PICGEN_STRICT_WEIGHTS=1` 可改为直接失败。
 
 ## 测试
 
