@@ -189,6 +189,38 @@ def probe_missing_models(weights_dir: str | Path | None = None) -> list[str]:
     return sorted(missing)
 
 
+def _item_failed(item: dict[str, Any]) -> bool:
+    return (not item.get("constraints_ok")) or bool(item.get("fail_reason"))
+
+
+def _mean_score(items: list[dict[str, Any]], key: str) -> float:
+    if not items:
+        return 0.0
+    return round(sum(float(item.get(key) or 0.0) for item in items) / len(items), 6)
+
+
+def summarize_group(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate count, failures, and mean scores for a list of scored items."""
+    return {
+        "count": len(items),
+        "fail_count": sum(1 for item in items if _item_failed(item)),
+        "mean_final": _mean_score(items, "final"),
+        "mean_aesthetic": _mean_score(items, "aesthetic"),
+        "mean_ocr_penalty": _mean_score(items, "ocr_penalty"),
+        "mean_vqa": _mean_score(items, "vqa"),
+        "mean_vqa_adjusted": _mean_score(items, "vqa_adjusted"),
+    }
+
+
+def summarize_by_category(details: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Group scored items by category and compute per-category means."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in details:
+        category = str(item.get("category") or "").strip() or "uncategorized"
+        grouped.setdefault(category, []).append(item)
+    return {category: summarize_group(grouped[category]) for category in sorted(grouped)}
+
+
 def score_results_dir(
     results_dir: str | Path,
     descriptions_csv: str | Path,
@@ -211,7 +243,9 @@ def score_results_dir(
         svg_path = results_path / f"{item_id}.svg"
         elapsed = elapsed_by_id.get(item_id)
         if not svg_path.exists():
-            details.append(_zero_item(item_id, row["description"], "missing_svg", elapsed))
+            missing_item = _zero_item(item_id, row["description"], "missing_svg", elapsed)
+            missing_item["category"] = row.get("category") or ""
+            details.append(missing_item)
             continue
         svg_code = svg_path.read_text(encoding="utf-8")
         item_questions = questions_by_id.get(item_id) or questions_by_id.get("") or None
@@ -227,14 +261,7 @@ def score_results_dir(
         scored["svg_path"] = str(svg_path)
         details.append(scored)
 
-    fail_count = sum(1 for item in details if not item.get("constraints_ok") or item.get("fail_reason"))
-    count = len(details)
-
-    def _mean(key: str) -> float:
-        if not details:
-            return 0.0
-        return round(sum(float(item.get(key) or 0.0) for item in details) / count, 6)
-
+    overall = summarize_group(details)
     elapsed_values = [item["elapsed_seconds"] for item in details if isinstance(item.get("elapsed_seconds"), (int, float))]
     sources = {
         "aesthetic": sorted({item.get("aesthetic_source") for item in details}),
@@ -242,13 +269,13 @@ def score_results_dir(
         "vqa": sorted({item.get("vqa_source") for item in details}),
     }
     metrics = {
-        "count": count,
-        "fail_count": fail_count,
-        "mean_final": _mean("final"),
-        "mean_aesthetic": _mean("aesthetic"),
-        "mean_ocr_penalty": _mean("ocr_penalty"),
-        "mean_vqa": _mean("vqa"),
-        "mean_vqa_adjusted": _mean("vqa_adjusted"),
+        "count": overall["count"],
+        "fail_count": overall["fail_count"],
+        "mean_final": overall["mean_final"],
+        "mean_aesthetic": overall["mean_aesthetic"],
+        "mean_ocr_penalty": overall["mean_ocr_penalty"],
+        "mean_vqa": overall["mean_vqa"],
+        "mean_vqa_adjusted": overall["mean_vqa_adjusted"],
         "mean_elapsed_seconds": round(sum(elapsed_values) / len(elapsed_values), 6) if elapsed_values else None,
         "eval_seconds": round(time.perf_counter() - started, 3),
         "beta": BETA,
@@ -257,6 +284,7 @@ def score_results_dir(
         "questions_path": str(resolved_questions) if resolved_questions else None,
         "results_dir": str(results_path),
         "descriptions": str(descriptions_csv),
+        "by_category": summarize_by_category(details),
     }
 
     if output_dir is not None:
