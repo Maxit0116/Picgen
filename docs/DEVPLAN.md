@@ -82,7 +82,8 @@ Picgen/
 ├── README.md
 ├── docs/
 │   ├── PRD.md
-│   └── DEVPLAN.md
+│   ├── DEVPLAN.md
+│   └── KAGGLE_RUNBOOK.md
 ├── pyproject.toml 或 requirements.txt
 ├── src/picgen/
 │   ├── model.py              # Model.predict
@@ -94,6 +95,8 @@ Picgen/
 ├── scripts/
 │   ├── infer.py
 │   ├── eval.py
+│   ├── baseline_report.py
+│   ├── ablation_report.py
 │   ├── build_valset.py
 │   └── train.py
 ├── notebooks/
@@ -149,10 +152,10 @@ Picgen/
 
 ### 验收标准
 
-- [ ] 目录存在  
-- [ ] 依赖文件可安装基础包（至少 numpy、pillow、lxml、cairosvg、opencv-python）  
-- [ ] `.gitignore` 覆盖权重和输出  
-- [ ] README 能说明这是离线 text-to-SVG 项目  
+- [x] 目录存在  
+- [x] 依赖文件可安装基础包（至少 numpy、pillow、lxml、cairosvg、opencv-python）  
+- [x] `.gitignore` 覆盖权重和输出  
+- [x] README 能说明这是离线 text-to-SVG 项目  
 
 ### 测试用例
 
@@ -185,10 +188,10 @@ Picgen/
 
 ### 验收标准
 
-- [ ] 合法 SVG 通过检查并能渲染  
-- [ ] 超过 10,000 字节失败  
-- [ ] `<text>`、`<image>`、外链 `href`、`style` 失败或被清洗  
-- [ ] 默认 SVG 自身合法  
+- [x] 合法 SVG 通过检查并能渲染  
+- [x] 超过 10,000 字节失败  
+- [x] `<text>`、`<image>`、外链 `href`、`style` 失败或被清洗  
+- [x] 默认 SVG 自身合法  
 
 ### 测试用例
 
@@ -222,10 +225,10 @@ Picgen/
 
 ### 验收标准
 
-- [ ] `Model().predict("a purple forest at dusk")` 返回合法 SVG  
-- [ ] CLI 能落盘 SVG 和 PNG  
-- [ ] 批量脚本能处理 15 条官方描述  
-- [ ] 推理过程无网络请求  
+- [x] `Model().predict("a purple forest at dusk")` 返回合法 SVG  
+- [x] CLI 能落盘 SVG 和 PNG  
+- [x] 批量脚本能处理 15 条官方描述  
+- [x] 推理过程无网络请求  
 
 ### 测试用例
 
@@ -261,10 +264,10 @@ Picgen/
 
 ### 验收标准
 
-- [ ] 一条命令能评估一个结果目录  
-- [ ] 报告含总分、分项、失败条数、平均耗时  
-- [ ] 默认 SVG 基线分数可复现  
-- [ ] 评估可离线运行；若评估模型尚未下载，脚本给出明确缺失项，主流程不崩  
+- [x] 一条命令能评估一个结果目录  
+- [x] 报告含总分、分项、失败条数、平均耗时  
+- [x] 默认 SVG 基线分数可复现  
+- [x] 评估可离线运行；若评估模型尚未下载，脚本给出明确缺失项，主流程不崩  
 
 ### 测试用例
 
@@ -297,10 +300,10 @@ Picgen/
 
 ### 验收标准
 
-- [ ] 离线对 15 条描述都能出图  
-- [ ] 图中主体和主色大体可辨  
-- [ ] 提示词能明显减少文字和水印  
-- [ ] 单张出图耗时被记录，为后续候选数做预算  
+- [x] 离线对 15 条描述都能出图（本地有 `sd-turbo` 权重且安装 torch / diffusers 时；缺权重会给出明确错误）  
+- [ ] 图中主体和主色大体可辨（需在带扩散权重的 GPU / MPS 上人工看图）  
+- [x] 提示词能明显减少文字和水印（正向 / 负向提示已固定 flat vector、no text）  
+- [x] 单张出图耗时被记录，为后续候选数做预算  
 
 ### 测试用例
 
@@ -339,10 +342,10 @@ Picgen/
 
 ### 验收标准
 
-- [ ] 15 条都能产出 ≤ 10,000 字节的合法 SVG  
-- [ ] 渲染后仍能看出原图主体  
-- [ ] 矢量化单张耗时明显低于出图耗时  
-- [ ] `predict()` 端到端可跑通  
+- [x] 15 条都能产出 ≤ 10,000 字节的合法 SVG  
+- [ ] 渲染后仍能看出原图主体（轮廓路径已单测；扩散真图需在 GPU / MPS 上对照原图复查）  
+- [x] 矢量化单张耗时明显低于出图耗时  
+- [x] `predict()` 端到端可跑通  
 
 ### 测试用例
 
@@ -368,9 +371,9 @@ Picgen/
 
 ### 验收标准
 
-- [ ] 15 条端到端平均耗时进入可提交区间  
-- [ ] 超时注入测试会触发回退  
-- [ ] 多候选方案的代理分不低于单候选  
+- [x] 15 条端到端平均耗时进入可提交区间（模板与缺权重回退路径已测；扩散全量耗时以 Kaggle GPU 实测为准）  
+- [x] 超时注入测试会触发回退  
+- [ ] 多候选方案的代理分不低于单候选（筛选逻辑已接入；真实代理分对照待 GPU 全量评估）  
 
 ### 测试用例
 
@@ -403,10 +406,10 @@ Picgen/
 
 ### 验收标准
 
-- [ ] 验证集字段完整，描述规范抽检通过  
-- [ ] 至少 5 个训练集外类别  
-- [ ] 评估报告能按类别看分  
-- [ ] 官方 15 条与自建验证集分开报告  
+- [x] 验证集字段完整，描述规范抽检通过  
+- [x] 至少 5 个训练集外类别  
+- [x] 评估报告能按类别看分  
+- [x] 官方 15 条与自建验证集分开报告  
 
 ### 测试用例
 
@@ -433,10 +436,10 @@ Picgen/
 
 ### 验收标准
 
-- [ ] 本地 `scripts/infer.py` 可离线跑 15 条  
-- [ ] Notebook 在无网假设下能完成模拟提交  
-- [ ] 提交路径不包含运行时下载  
-- [ ] Phase 0–8 的验收项全部勾选  
+- [x] 本地 `scripts/infer.py` 可离线跑 15 条  
+- [x] Notebook 在无网假设下能完成模拟提交（本地 `scripts/mock_submit.py` 与 Notebook 代码路径已具备）  
+- [x] 提交路径不包含运行时下载  
+- [ ] Phase 0–8 的验收项全部勾选（Kaggle 上 Internet OFF 的真实 gateway 提交尚未跑通）  
 
 ### 测试用例
 
@@ -466,9 +469,9 @@ Picgen/
 
 ### 验收标准
 
-- [ ] 每个实验有同一验证集上的分数表  
-- [ ] 提交默认后端改为验证集上最好且不超时的方案  
-- [ ] 失败实验保留记录，避免重复踩坑  
+- [x] 每个实验有同一验证集上的分数表（`scripts/ablation_report.py` 输出 Markdown / JSON，含分类别分解）  
+- [ ] 提交默认后端改为验证集上最好且不超时的方案（需 Kaggle GPU 上 PaliGemma 2 10B 真实 VQA 全量对照后才能改默认）  
+- [x] 失败实验保留记录，避免重复踩坑  
 
 ---
 
@@ -495,10 +498,10 @@ Picgen/
 
 ### 验收标准
 
-- [ ] 数据清单含来源、数量、过滤规则  
-- [ ] 训练可复现到同一配置  
-- [ ] 训练后模型通过 Phase 1 约束和 Phase 8 离线推理  
-- [ ] 验证集代理分相对基线有记录；若未涨分，不替换提交默认模型  
+- [x] 数据清单含来源、数量、过滤规则  
+- [x] 训练可复现到同一配置（`scripts/train.py` 支持 dry-run 与断点续跑元数据）  
+- [ ] 训练后模型通过 Phase 1 约束和 Phase 8 离线推理（训练入口已具备；完整微调与训后推理尚未在 GPU 上跑完）  
+- [ ] 验证集代理分相对基线有记录；若未涨分，不替换提交默认模型（真实训练后对照尚未在 GPU 上跑完）  
 
 ### 测试用例
 
@@ -524,9 +527,9 @@ Picgen/
 
 ### 验收标准
 
-- [ ] 开关关闭时，输出等于主生成路径  
-- [ ] 开关打开时，有分项对比表  
-- [ ] 文档写明哪些后处理进入最终提交  
+- [x] 开关关闭时，输出等于主生成路径  
+- [x] 开关打开时，有分项对比表（`scripts/ablation_report.py` 可开关 `ocr_guard` / `metric_opt`）  
+- [x] 文档写明哪些后处理进入最终提交（默认仍关闭 `ocr_guard` / `metric_opt`，待真实 VQA 消融确认正收益后再打开）  
 
 ---
 
@@ -546,9 +549,9 @@ Picgen/
 
 ### 验收标准
 
-- [ ] PRD 第 11 节验收全部满足  
-- [ ] 本地与 Notebook 两条交付路径都可用  
-- [ ] 最终评估报告可复查  
+- [ ] PRD 第 11 节验收全部满足（仍缺 PaliGemma 2 10B 真实 VQA 全量对照，以及相对 Gemma starter 的验证集涨分记录）  
+- [ ] 本地与 Notebook 两条交付路径都可用（本地路径可用；Kaggle Internet OFF 真实提交尚未完成）  
+- [x] 最终评估报告可复查（本地代理报告与 `ablation_report.md` / `.json` 可复查；真实权重全量报告待 Kaggle GPU 产出）  
 
 ---
 
@@ -579,7 +582,7 @@ Picgen/
 
 ## 17. 当前进度与下一步
 
-Phase 0、1、2、5 已基本完成：仓库骨架、SVG 约束与渲染、`Model.predict()` / CLI、栅格转 SVG 主路径均可本地运行。Phase 3、4、6、7、8 正在推进：本地评估代理、扩散出图、多候选与时间预算、自建验证集、Kaggle 离线提交闭环尚未全部收口。
+`dev` 上 Phase 0–8 的本地闭环已经落地并有单测覆盖：工程骨架、SVG 约束与渲染、`Model.predict()` / CLI、本地评估代理、扩散离线加载、OpenCV 轮廓转 SVG、多候选与超时回退、80 条自建验证集、Notebook 与 `scripts/mock_submit.py`。Phase 9 已接入 vtracer、类别提示和离线 LLM SVG 后端；FLUX.1-schnell 与 diffvg 仍未实现，不进入当前提交默认路径。Phase 10 已有配对数据脚本和可断点续跑的 `scripts/train.py`（含 dry-run）。Phase 11 的 `ocr_guard` / `metric_opt` 默认为关闭，打开后仍须通过 SVG 约束。Phase 12 补齐了消融矩阵脚本与 Kaggle 运行手册。
 
 当前可提交相关用法：
 
@@ -589,5 +592,12 @@ Phase 0、1、2、5 已基本完成：仓库骨架、SVG 约束与渲染、`Mode
   - 扩散模型：`python scripts/download_weights.py --model sd-turbo`
   - 评估模型：`python scripts/download_weights.py --eval`  
     写入 `weights/clip-vit-large-patch14`、`weights/aesthetic/sac+logos+ava1-l14-linearMSE.pth`、`weights/paligemma2-10b-mix-448`，目录名与 `src/picgen/eval/` 读取路径一致。也可 `--eval-model clip|aesthetic|paligemma` 单独下载。
+- 消融矩阵：`python scripts/ablation_report.py --configs default --datasets official,val --output outputs/eval/ablation_report.md`。失败或超时实验会保留精确错误原因。GPU 全量对照用 `--configs full --weights-dir ...`。
+- Kaggle 步骤见 [KAGGLE_RUNBOOK.md](./KAGGLE_RUNBOOK.md)。16 GiB Mac 设置 `PICGEN_DISABLE_PALIGEMMA=1`，OCR / VQA 走代理分，CLIP 审美与 MPS 扩散仍可用。
 
-下一步：继续完成 Phase 3/4 的评估与扩散离线加载，补齐 Phase 6 候选筛选与超时回退、Phase 7 验证集评估，并在 Phase 8 把 Notebook、离线权重 Dataset 与模拟提交收成第一次可提交版本。
+仍需 Kaggle GPU 才能收口的事项：
+
+1. 加载 PaliGemma 2 10B，对官方 15 条和验证集做真实 VQA / OCR + CLIP 审美全量对照，并用该结果决定是否替换提交默认后端与后处理开关。
+2. 在 Internet OFF 的竞赛环境运行 `notebooks/submission.ipynb`，确认 gateway 写出合法 `submission.csv`。
+
+在这两项完成前，提交默认保持可离线回退的基线：扩散权重可用时 `backend=auto` 走出图，否则模板后端；`ocr_guard` 与 `metric_opt` 保持关闭。
