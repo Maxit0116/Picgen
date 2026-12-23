@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import os
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +10,12 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from picgen.runtime.offline import enable_offline_mode, resolve_weights_dir
+from picgen.runtime.offline import (
+    candidate_weight_roots,
+    enable_offline_mode,
+    paligemma_disabled,
+    resolve_weights_dir,
+)
 
 PALIGEMMA_DIR_NAMES = (
     "paligemma2-10b-mix-448",
@@ -41,22 +45,6 @@ def _as_rgb_array(image: Image.Image | np.ndarray) -> np.ndarray:
     return np.asarray(image.convert("RGB"), dtype=np.uint8)
 
 
-def _candidate_roots(weights_dir: str | Path | None = None) -> list[Path]:
-    roots = [resolve_weights_dir(weights_dir)]
-    env_path = os.environ.get("PICGEN_WEIGHTS")
-    if env_path:
-        roots.append(Path(env_path).expanduser().resolve())
-    roots.append(Path(__file__).resolve().parents[3] / "weights")
-    unique: list[Path] = []
-    seen: set[Path] = set()
-    for root in roots:
-        if root in seen:
-            continue
-        seen.add(root)
-        unique.append(root)
-    return unique
-
-
 def _looks_like_vlm_dir(path: Path) -> bool:
     if not path.is_dir():
         return False
@@ -66,7 +54,7 @@ def _looks_like_vlm_dir(path: Path) -> bool:
 
 
 def find_paligemma_dir(weights_dir: str | Path | None = None) -> Path | None:
-    for root in _candidate_roots(weights_dir):
+    for root in candidate_weight_roots(weights_dir):
         if not root.exists():
             continue
         for name in PALIGEMMA_DIR_NAMES:
@@ -84,7 +72,7 @@ def find_paligemma_dir(weights_dir: str | Path | None = None) -> Path | None:
 
 def missing_ocr_models(weights_dir: str | Path | None = None) -> list[str]:
     missing: list[str] = []
-    if find_paligemma_dir(weights_dir) is None:
+    if paligemma_disabled() or find_paligemma_dir(weights_dir) is None:
         missing.append("paligemma2-10b-mix-448")
     try:
         import torch  # noqa: F401
@@ -158,11 +146,14 @@ def heuristic_detect_chars(image: Image.Image | np.ndarray) -> int:
 
 
 def _load_paligemma(weights_dir: str | Path | None = None):
-    cache_key = str(resolve_weights_dir(weights_dir))
+    cache_key = f"{resolve_weights_dir(weights_dir)}|disabled={paligemma_disabled()}"
     if cache_key in _OCR_CACHE:
         return _OCR_CACHE[cache_key]
 
     enable_offline_mode()
+    if paligemma_disabled():
+        _OCR_CACHE[cache_key] = None
+        return None
     model_dir = find_paligemma_dir(weights_dir)
     if model_dir is None:
         _OCR_CACHE[cache_key] = None

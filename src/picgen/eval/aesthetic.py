@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 from PIL import Image
 
-from picgen.runtime.offline import enable_offline_mode, resolve_weights_dir
+from picgen.runtime.offline import candidate_weight_roots, enable_offline_mode, resolve_weights_dir
 
 AESTHETIC_WEIGHT_NAMES = (
     "sac+logos+ava1-l14-linearMSE.pth",
@@ -44,27 +43,8 @@ def _as_rgb_array(image: Image.Image | np.ndarray) -> np.ndarray:
     return np.asarray(rgb, dtype=np.float32)
 
 
-def _candidate_roots(weights_dir: str | Path | None = None) -> list[Path]:
-    roots: list[Path] = []
-    resolved = resolve_weights_dir(weights_dir)
-    roots.append(resolved)
-    env_path = os.environ.get("PICGEN_WEIGHTS")
-    if env_path:
-        roots.append(Path(env_path).expanduser().resolve())
-    local = Path(__file__).resolve().parents[3] / "weights"
-    roots.append(local)
-    unique: list[Path] = []
-    seen: set[Path] = set()
-    for root in roots:
-        if root in seen:
-            continue
-        seen.add(root)
-        unique.append(root)
-    return unique
-
-
 def find_aesthetic_weights(weights_dir: str | Path | None = None) -> Path | None:
-    for root in _candidate_roots(weights_dir):
+    for root in candidate_weight_roots(weights_dir):
         if not root.exists():
             continue
         for name in AESTHETIC_WEIGHT_NAMES:
@@ -85,7 +65,7 @@ def find_aesthetic_weights(weights_dir: str | Path | None = None) -> Path | None
 
 
 def find_clip_dir(weights_dir: str | Path | None = None) -> Path | None:
-    for root in _candidate_roots(weights_dir):
+    for root in candidate_weight_roots(weights_dir):
         if not root.exists():
             continue
         candidates = [root / name for name in CLIP_DIR_NAMES]
@@ -244,6 +224,112 @@ def _load_clip_aesthetic(weights_dir: str | Path | None = None):
         return None
 
 
+def _looks_like_feature_tensor(value: Any) -> bool:
+    return (
+        value is not None
+        and hasattr(value, "shape")
+        and hasattr(value, "norm")
+        and not hasattr(value, "pooler_output")
+        and not hasattr(value, "image_embeds")
+    )
+
+
+def extract_clip_feature_tensor(features: Any) -> Any:
+    """Return a CLIP embedding tensor from transformers 4.x or 5.x outputs.
+
+    Transformers 4.x ``get_image_features`` / ``get_text_features`` return a
+    raw tensor. Transformers 5.x returns ``BaseModelOutputWithPooling`` whose
+    projected embedding lives in ``pooler_output`` (or ``image_embeds`` /
+    ``text_embeds`` on related output objects).
+    """
+    if _looks_like_feature_tensor(features):
+        return features
+
+    for attr in ("image_embeds", "text_embeds", "pooler_output"):
+        value = getattr(features, attr, None)
+        if _looks_like_feature_tensor(value):
+            return value
+
+    if isinstance(features, (tuple, list)):
+        pooled: list[Any] = []
+        tensors: list[Any] = []
+        for item in features:
+            extracted = None
+            if _looks_like_feature_tensor(item):
+                extracted = item
+            else:
+                try:
+                    extracted = extract_clip_feature_tensor(item)
+                except TypeError:
+                    extracted = None
+            if extracted is None:
+                continue
+            tensors.append(extracted)
+            ndim = getattr(extracted, "ndim", None)
+            if ndim is None:
+                shape = getattr(extracted, "shape", ())
+                ndim = len(shape)
+            if ndim == 2:
+                pooled.append(extracted)
+        if pooled:
+            return pooled[0]
+        if tensors:
+            return tensors[0]
+
+    raise TypeError(
+        "CLIP features must be a tensor or a model output with "
+        "pooler_output / image_embeds"
+    )
+
+
+def _predictor_input_size(predictor: Any) -> int | None:
+    linear = getattr(predictor, "linear", None)
+    in_features = getattr(linear, "in_features", None)
+    if in_features is not None:
+        return int(in_features)
+    layers = getattr(predictor, "layers", None)
+    if layers is not None:
+        try:
+            first = layers[0]
+        except Exception:
+            first = None
+        in_features = getattr(first, "in_features", None)
+        if in_features is not None:
+            return int(in_features)
+    return None
+
+
+def project_clip_image_features(
+    features: Any,
+    clip_model: Any | None = None,
+    expected_dim: int | None = None,
+) -> Any:
+    """Ensure CLIP image features are the projected embedding used by the aesthetic head."""
+    tensor = extract_clip_feature_tensor(features)
+    if expected_dim is None:
+        return tensor
+    shape = getattr(tensor, "shape", ())
+    if not shape:
+        return tensor
+    width = int(shape[-1])
+    if width == int(expected_dim):
+        return tensor
+    projection = getattr(clip_model, "visual_projection", None) if clip_model is not None else None
+    if projection is None:
+        return tensor
+    projected = projection(tensor)
+    projected_shape = getattr(projected, "shape", ())
+    if projected_shape and int(projected_shape[-1]) == int(expected_dim):
+        return projected
+    return tensor
+
+
+def l2_normalize_features(features: Any) -> Any:
+    """L2-normalize CLIP embeddings along the last dimension."""
+    tensor = extract_clip_feature_tensor(features)
+    return tensor / tensor.norm(dim=-1, keepdim=True)
+
+
 def model_aesthetic_score(
     image: Image.Image,
     weights_dir: str | Path | None = None,
@@ -258,9 +344,16 @@ def model_aesthetic_score(
     rgb = image.convert("RGB")
     inputs = processor(images=rgb, return_tensors="pt")
     with torch.no_grad():
-        features = clip_model.get_image_features(**inputs)
-        features = features / features.norm(dim=-1, keepdim=True)
-        raw = predictor(features.float()).reshape(-1)[0].item()
+        raw_features = clip_model.get_image_features(**inputs)
+        features = project_clip_image_features(
+            raw_features,
+            clip_model=clip_model,
+            expected_dim=_predictor_input_size(predictor),
+        )
+        features = l2_normalize_features(features)
+        scored = predictor(features.float())
+        raw = scored.reshape(-1)[0]
+        raw = raw.item() if hasattr(raw, "item") else float(raw)
     scaled = raw / 10.0 if raw > 1.5 else raw
     return round(_clip01(float(scaled)), 6)
 

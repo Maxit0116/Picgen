@@ -27,7 +27,11 @@ def parse_infer_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output", default="outputs/infer", help="Output directory")
     parser.add_argument("--backend", default="auto", choices=["auto", "template", "diffusion"])
     parser.add_argument("--timeout", type=float, default=240.0)
-    parser.add_argument("--weights-dir", default=None)
+    parser.add_argument(
+        "--weights-dir",
+        default=None,
+        help="Optional local weights directory. When set, only this directory is searched.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--candidates", type=int, default=DEFAULT_DIFFUSION_CANDIDATES)
     return parser.parse_args(argv)
@@ -47,7 +51,14 @@ def parse_eval_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional questions CSV/JSON/parquet, or a directory containing questions.csv/parquet",
     )
     parser.add_argument("--output", default="outputs/eval", help="Directory for metrics.json and details")
-    parser.add_argument("--weights-dir", default=None, help="Optional local weights directory")
+    parser.add_argument(
+        "--weights-dir",
+        default=None,
+        help=(
+            "Optional local weights directory. When set, only this directory is searched. "
+            "Set PICGEN_DISABLE_PALIGEMMA=1 to skip PaliGemma OCR/VQA and use proxy scores."
+        ),
+    )
     return parser.parse_args(argv)
 
 
