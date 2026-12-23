@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""DEVELOPMENT-ONLY helper: download a public diffusion snapshot into weights/.
+"""DEVELOPMENT-ONLY helper: download public diffusion and eval snapshots into weights/.
 
 Inference code must not import this script. Runtime generation loads local
 folders only and never calls the Hugging Face Hub or ModelScope.
+
+Eval destinations match the directory names read by
+``src/picgen/eval/aesthetic.py``, ``ocr.py``, and ``vqa.py``:
+``clip-vit-large-patch14``, ``aesthetic/sac+logos+ava1-l14-linearMSE.pth``,
+and ``paligemma2-10b-mix-448``.
 """
 
 from __future__ import annotations
@@ -62,21 +67,79 @@ HF_ALLOW_PATTERNS = [
 
 USER_AGENT = "picgen-weight-downloader/0.1"
 
+# Canonical names must match src/picgen/eval/{aesthetic,ocr,vqa}.py lookups.
+EVAL_MODELS = {
+    "clip-vit-large-patch14": {
+        "kind": "snapshot",
+        "repo_id": "openai/clip-vit-large-patch14",
+        "modelscope_ids": (
+            "AI-ModelScope/clip-vit-large-patch14",
+            "openai-mirror/clip-vit-large-patch14",
+        ),
+        "dirname": "clip-vit-large-patch14",
+        "ready": "clip",
+    },
+    "sac+logos+ava1-l14-linearMSE": {
+        "kind": "file",
+        "filename": "sac+logos+ava1-l14-linearMSE.pth",
+        "dirname": "aesthetic",
+        "urls": (
+            "https://huggingface.co/camenduru/improved-aesthetic-predictor/resolve/main/sac%2Blogos%2Bava1-l14-linearMSE.pth",
+            "https://huggingface.co/haor/aesthetics/resolve/main/sac%2Blogos%2Bava1-l14-linearMSE.pth",
+            "https://github.com/christophschuhmann/improved-aesthetic-predictor/raw/main/sac+logos+ava1-l14-linearMSE.pth",
+        ),
+        "sha256": "21dd590f3ccdc646f0d53120778b296013b096a035a2718c9cb0d511bff0f1e0",
+        "size": 3714759,
+        "ready": "aesthetic",
+    },
+    "paligemma2-10b-mix-448": {
+        "kind": "snapshot",
+        "repo_id": "google/paligemma2-10b-mix-448",
+        "modelscope_ids": ("google/paligemma2-10b-mix-448",),
+        "dirname": "paligemma2-10b-mix-448",
+        "ready": "vlm",
+        "gated": True,
+    },
+}
+
+EVAL_ALIASES = {
+    "clip": "clip-vit-large-patch14",
+    "clip-vit-large-patch14": "clip-vit-large-patch14",
+    "aesthetic": "sac+logos+ava1-l14-linearMSE",
+    "sac+logos+ava1-l14-linearMSE": "sac+logos+ava1-l14-linearMSE",
+    "paligemma": "paligemma2-10b-mix-448",
+    "paligemma2": "paligemma2-10b-mix-448",
+    "paligemma2-10b-mix-448": "paligemma2-10b-mix-448",
+    "all": "all",
+}
+
+EVAL_SKIP_SUFFIXES = (".msgpack", ".h5", ".ot", ".onnx", ".jpg", ".jpeg", ".png", ".gif", ".md")
+EVAL_SKIP_NAMES = {
+    "flax_model.msgpack",
+    "tf_model.h5",
+    "rust_model.ot",
+    "README.md",
+    ".gitattributes",
+}
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Download a public diffusion model into weights/ (dev only, needs network)."
+        description=(
+            "Download public diffusion and/or local evaluation weights into weights/ "
+            "(dev only, needs network)."
+        )
     )
     parser.add_argument(
         "--model",
         choices=sorted(MODELS),
-        default="sd-turbo",
-        help="Public model to download (default: sd-turbo)",
+        default=None,
+        help="Public diffusion model to download (default: sd-turbo when no --eval flag is set)",
     )
     parser.add_argument(
         "--output",
         default=None,
-        help="Destination directory (default: weights/<model>)",
+        help="Destination directory for the diffusion snapshot (default: weights/<model>)",
     )
     parser.add_argument("--revision", default=None, help="Optional Hub revision")
     parser.add_argument(
@@ -89,6 +152,31 @@ def parse_args() -> argparse.Namespace:
         "--full",
         action="store_true",
         help="Download the full snapshot, including fp32 copies and combined checkpoints",
+    )
+    parser.add_argument(
+        "--eval",
+        action="store_true",
+        help=(
+            "Download all local evaluation weights: clip-vit-large-patch14, "
+            "sac+logos+ava1-l14-linearMSE, paligemma2-10b-mix-448"
+        ),
+    )
+    parser.add_argument(
+        "--eval-model",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help=(
+            "Download one evaluation asset. Repeatable. "
+            "Choices: clip-vit-large-patch14 (clip), "
+            "sac+logos+ava1-l14-linearMSE (aesthetic), "
+            "paligemma2-10b-mix-448 (paligemma), all"
+        ),
+    )
+    parser.add_argument(
+        "--weights-root",
+        default=None,
+        help="Root directory for evaluation weights (default: <repo>/weights)",
     )
     return parser.parse_args()
 
@@ -218,10 +306,203 @@ def _snapshot_ready(destination: Path) -> bool:
     return any(path.is_file() for path in checks)
 
 
-def main() -> None:
-    args = parse_args()
+def _wanted_eval_models(args: argparse.Namespace) -> list[str]:
+    names: list[str] = []
+    if args.eval:
+        names.extend(
+            [
+                "clip-vit-large-patch14",
+                "sac+logos+ava1-l14-linearMSE",
+                "paligemma2-10b-mix-448",
+            ]
+        )
+    for raw in args.eval_model:
+        key = raw.strip()
+        canonical = EVAL_ALIASES.get(key)
+        if canonical is None:
+            allowed = ", ".join(sorted(EVAL_ALIASES))
+            raise SystemExit(f"Unknown --eval-model {raw!r}. Allowed: {allowed}")
+        if canonical == "all":
+            names.extend(
+                [
+                    "clip-vit-large-patch14",
+                    "sac+logos+ava1-l14-linearMSE",
+                    "paligemma2-10b-mix-448",
+                ]
+            )
+        else:
+            names.append(canonical)
+    unique: list[str] = []
+    seen: set[str] = set()
+    for name in names:
+        if name not in seen:
+            seen.add(name)
+            unique.append(name)
+    return unique
+
+
+def _clip_ready(destination: Path) -> bool:
+    has_config = (destination / "config.json").is_file()
+    has_weights = any(
+        (destination / name).is_file()
+        for name in ("pytorch_model.bin", "model.safetensors", "model.safetensors.index.json")
+    )
+    has_processor = (destination / "preprocessor_config.json").is_file() or (
+        destination / "processor_config.json"
+    ).is_file()
+    return has_config and has_weights and has_processor
+
+
+def _vlm_ready(destination: Path) -> bool:
+    if not (destination / "config.json").is_file():
+        return False
+    return any(destination.glob("*.safetensors")) or any(destination.glob("*.bin"))
+
+
+def _aesthetic_ready(destination: Path) -> bool:
+    path = destination / "sac+logos+ava1-l14-linearMSE.pth"
+    return path.is_file() and path.stat().st_size > 1_000_000
+
+
+def _eval_ready(kind: str, destination: Path) -> bool:
+    if kind == "clip":
+        return _clip_ready(destination)
+    if kind == "vlm":
+        return _vlm_ready(destination)
+    if kind == "aesthetic":
+        return _aesthetic_ready(destination)
+    return destination.exists()
+
+
+def _keep_eval_file(path: str) -> bool:
+    name = Path(path).name
+    if name in EVAL_SKIP_NAMES:
+        return False
+    lowered = name.lower()
+    return not any(lowered.endswith(suffix) for suffix in EVAL_SKIP_SUFFIXES)
+
+
+def download_eval_snapshot_from_modelscope(repo_id: str, destination: Path, full: bool) -> None:
+    files = _modelscope_files(repo_id)
+    by_path = {item["Path"]: item for item in files}
+    wanted = [path for path in by_path if full or _keep_eval_file(path)]
+    if not wanted:
+        raise SystemExit(f"ModelScope repo {repo_id} has no downloadable files")
+    print(f"Downloading {len(wanted)} files from ModelScope {repo_id} -> {destination}")
+    for path in wanted:
+        meta = by_path[path]
+        url = f"https://www.modelscope.cn/models/{repo_id}/resolve/master/{path}"
+        sha = meta.get("Sha256") or None
+        size = int(meta.get("Size") or 0) or None
+        _download_url(url, destination / path, size, sha)
+
+
+def download_eval_snapshot_from_huggingface(
+    repo_id: str, destination: Path, revision: str | None, full: bool
+) -> None:
+    try:
+        from huggingface_hub import snapshot_download
+    except ImportError as exc:
+        raise SystemExit(
+            "huggingface_hub is required to download weights. "
+            "Install ML extras with: pip install -r requirements-ml.txt"
+        ) from exc
+
+    kwargs: dict = {
+        "repo_id": repo_id,
+        "local_dir": str(destination),
+        "revision": revision,
+    }
+    if not full:
+        kwargs["ignore_patterns"] = [
+            "*.msgpack",
+            "*.h5",
+            "*.ot",
+            "*.onnx",
+            "*.jpg",
+            "*.png",
+            "flax_model*",
+            "tf_model*",
+            "rust_model*",
+        ]
+    snapshot_download(**kwargs)
+
+
+def download_aesthetic_head(spec: dict, destination: Path) -> None:
+    destination.mkdir(parents=True, exist_ok=True)
+    target = destination / spec["filename"]
+    errors: list[str] = []
+    for url in spec["urls"]:
+        try:
+            _download_url(url, target, spec.get("size"), spec.get("sha256"))
+            if _aesthetic_ready(destination):
+                print(f"Ready: {target}")
+                return
+            errors.append(f"{url}: file is incomplete")
+        except Exception as exc:  # noqa: BLE001 - try the next public mirror
+            errors.append(f"{url}: {exc}")
+            print(f"aesthetic download failed from {url}: {exc}")
+            if target.is_file() and target.stat().st_size != spec.get("size"):
+                target.unlink()
+    raise SystemExit("Aesthetic head download failed:\n" + "\n".join(errors))
+
+
+def download_eval_model(
+    name: str,
+    weights_root: Path,
+    source: str,
+    revision: str | None,
+    full: bool,
+) -> None:
+    spec = EVAL_MODELS[name]
+    destination = (weights_root / spec["dirname"]).expanduser().resolve()
+    destination.mkdir(parents=True, exist_ok=True)
+    print(f"Downloading eval asset {name} -> {destination}")
+
+    if spec["kind"] == "file":
+        download_aesthetic_head(spec, destination)
+        return
+
+    errors: list[str] = []
+    sources = [source] if source != "auto" else ["modelscope", "huggingface"]
+    for current in sources:
+        try:
+            if current == "modelscope":
+                last_error = None
+                downloaded = False
+                for repo_id in spec["modelscope_ids"]:
+                    try:
+                        download_eval_snapshot_from_modelscope(repo_id, destination, full=full)
+                        downloaded = True
+                        break
+                    except Exception as exc:  # noqa: BLE001 - try the next ModelScope mirror
+                        last_error = exc
+                        print(f"ModelScope {repo_id} failed: {exc}")
+                if not downloaded:
+                    raise RuntimeError(last_error or "no ModelScope repo succeeded")
+            else:
+                download_eval_snapshot_from_huggingface(
+                    spec["repo_id"], destination, revision=revision, full=full
+                )
+            if _eval_ready(spec["ready"], destination):
+                print(f"Ready: {destination}")
+                return
+            errors.append(f"{current}: download finished but {name} is incomplete")
+        except Exception as exc:  # noqa: BLE001 - try the next public source
+            errors.append(f"{current}: {exc}")
+            print(f"{current} download failed: {exc}")
+
+    hint = ""
+    if spec.get("gated"):
+        hint = (
+            "\nPaliGemma 2 is gated on Hugging Face: accept the license and set HF_TOKEN, "
+            "or retry with --source modelscope."
+        )
+    raise SystemExit(f"Download failed for {name}:\n" + "\n".join(errors) + hint)
+
+
+def download_diffusion_model(args: argparse.Namespace, repo_root: Path) -> None:
     spec = MODELS[args.model]
-    repo_root = Path(__file__).resolve().parents[1]
     destination = Path(args.output) if args.output else repo_root / "weights" / spec["dirname"]
     destination = destination.expanduser().resolve()
     destination.mkdir(parents=True, exist_ok=True)
@@ -246,6 +527,34 @@ def main() -> None:
             print(f"{source} download failed: {exc}")
 
     raise SystemExit("Download failed:\n" + "\n".join(errors))
+
+
+def main() -> None:
+    args = parse_args()
+    repo_root = Path(__file__).resolve().parents[1]
+    eval_names = _wanted_eval_models(args)
+    download_diffusion = args.model is not None or not eval_names
+    if download_diffusion and args.model is None:
+        args.model = "sd-turbo"
+
+    if download_diffusion:
+        download_diffusion_model(args, repo_root)
+
+    if eval_names:
+        weights_root = (
+            Path(args.weights_root).expanduser().resolve()
+            if args.weights_root
+            else (repo_root / "weights")
+        )
+        weights_root.mkdir(parents=True, exist_ok=True)
+        for name in eval_names:
+            download_eval_model(
+                name,
+                weights_root=weights_root,
+                source=args.source,
+                revision=args.revision,
+                full=args.full,
+            )
 
 
 if __name__ == "__main__":

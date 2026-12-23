@@ -577,6 +577,17 @@ Picgen/
 
 ---
 
-## 17. 当前下一步
+## 17. 当前进度与下一步
 
-从 **Phase 0：工程初始化** 开始。完成后再做 Phase 1 的 SVG 约束与渲染底座。
+Phase 0、1、2、5 已基本完成：仓库骨架、SVG 约束与渲染、`Model.predict()` / CLI、栅格转 SVG 主路径均可本地运行。Phase 3、4、6、7、8 正在推进：本地评估代理、扩散出图、多候选与时间预算、自建验证集、Kaggle 离线提交闭环尚未全部收口。
+
+当前可提交相关用法：
+
+- 本地模拟提交：`python scripts/mock_submit.py --backend template --candidates 2`。若环境中存在 `kaggle_evaluation`，脚本会优先调用 `kaggle_evaluation.test(Model)`；否则走与官方网关一致的本地循环（`Model()` → `predict(description)` → 校验 SVG → 写出 `id,svg`）。
+- 提交 Notebook：`notebooks/submission.ipynb`。关闭互联网后，从挂载的 wheelhouse 执行 `pip install --no-index --find-links ...`，用 `PICGEN_SRC` / `PICGEN_WEIGHTS`（或 `/kaggle/input/...`）加载源码与权重，默认 `candidates=2`。缺权重时打印明确警告；设置 `STRICT_WEIGHTS = True` 或 `PICGEN_STRICT_WEIGHTS=1` 则直接失败。
+- 开发机下载权重（需联网，推理代码不会调用）：
+  - 扩散模型：`python scripts/download_weights.py --model sd-turbo`
+  - 评估模型：`python scripts/download_weights.py --eval`  
+    写入 `weights/clip-vit-large-patch14`、`weights/aesthetic/sac+logos+ava1-l14-linearMSE.pth`、`weights/paligemma2-10b-mix-448`，目录名与 `src/picgen/eval/` 读取路径一致。也可 `--eval-model clip|aesthetic|paligemma` 单独下载。
+
+下一步：继续完成 Phase 3/4 的评估与扩散离线加载，补齐 Phase 6 候选筛选与超时回退、Phase 7 验证集评估，并在 Phase 8 把 Notebook、离线权重 Dataset 与模拟提交收成第一次可提交版本。
