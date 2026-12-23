@@ -10,6 +10,7 @@ from typing import Any
 
 from picgen.eval.aesthetic import missing_aesthetic_models, score_aesthetic
 from picgen.eval.ocr import detect_text, missing_ocr_models
+from picgen.eval.preprocess import preprocess_image
 from picgen.eval.vqa import load_questions, resolve_questions_path, score_vqa
 from picgen.runtime.offline import enable_offline_mode
 from picgen.svg.constraints import SVGConstraints
@@ -24,6 +25,7 @@ def _zero_item(
     description: str,
     reason: str,
     elapsed_seconds: float | None = None,
+    apply_preprocess: bool = False,
 ) -> dict[str, Any]:
     return {
         "id": item_id,
@@ -41,6 +43,7 @@ def _zero_item(
         "fail_reason": reason,
         "elapsed_seconds": elapsed_seconds,
         "svg_bytes": 0,
+        "apply_preprocess": bool(apply_preprocess),
     }
 
 
@@ -63,13 +66,21 @@ def score_item(
     weights_dir: str | Path | None = None,
     elapsed_seconds: float | None = None,
     constraints: SVGConstraints | None = None,
+    apply_preprocess: bool = False,
 ) -> dict[str, Any]:
     """Score one SVG. Invalid or unreadable SVG returns zeros."""
     enable_offline_mode()
     checker = constraints or SVGConstraints()
     svg_text = "" if svg_code is None else str(svg_code)
+    preprocess_enabled = bool(apply_preprocess)
     if not checker.is_valid(svg_text):
-        result = _zero_item(item_id, description, "invalid_svg", elapsed_seconds)
+        result = _zero_item(
+            item_id,
+            description,
+            "invalid_svg",
+            elapsed_seconds,
+            apply_preprocess=preprocess_enabled,
+        )
         result["svg_bytes"] = len(svg_text.encode("utf-8"))
         return result
 
@@ -81,10 +92,31 @@ def score_item(
             validate=False,
         )
     except Exception as exc:  # noqa: BLE001 - render failures score as zeros
-        result = _zero_item(item_id, description, f"render_failed:{exc}", elapsed_seconds)
+        result = _zero_item(
+            item_id,
+            description,
+            f"render_failed:{exc}",
+            elapsed_seconds,
+            apply_preprocess=preprocess_enabled,
+        )
         result["constraints_ok"] = True
         result["svg_bytes"] = len(svg_text.encode("utf-8"))
         return result
+
+    if preprocess_enabled:
+        try:
+            image = preprocess_image(image)
+        except Exception as exc:  # noqa: BLE001 - preprocess failures score as zeros
+            result = _zero_item(
+                item_id,
+                description,
+                f"preprocess_failed:{exc}",
+                elapsed_seconds,
+                apply_preprocess=True,
+            )
+            result["constraints_ok"] = True
+            result["svg_bytes"] = len(svg_text.encode("utf-8"))
+            return result
 
     aesthetic = score_aesthetic(image, weights_dir=weights_dir)
     ocr = detect_text(image, weights_dir=weights_dir)
@@ -115,6 +147,7 @@ def score_item(
         "fail_reason": None,
         "elapsed_seconds": elapsed_seconds,
         "svg_bytes": len(svg_text.encode("utf-8")),
+        "apply_preprocess": preprocess_enabled,
         "missing_models": sorted(
             set(aesthetic.get("missing_models") or [])
             | set(ocr.get("missing_models") or [])
@@ -227,6 +260,7 @@ def score_results_dir(
     questions_path: str | Path | None = None,
     output_dir: str | Path | None = None,
     weights_dir: str | Path | None = None,
+    apply_preprocess: bool = False,
 ) -> dict[str, Any]:
     enable_offline_mode()
     results_path = Path(results_dir)
@@ -235,6 +269,7 @@ def score_results_dir(
     questions_by_id = load_questions(resolved_questions) if resolved_questions else {}
     elapsed_by_id = _load_sidecar_elapsed(results_path)
     missing_models = probe_missing_models(weights_dir)
+    preprocess_enabled = bool(apply_preprocess)
 
     details: list[dict[str, Any]] = []
     started = time.perf_counter()
@@ -243,7 +278,13 @@ def score_results_dir(
         svg_path = results_path / f"{item_id}.svg"
         elapsed = elapsed_by_id.get(item_id)
         if not svg_path.exists():
-            missing_item = _zero_item(item_id, row["description"], "missing_svg", elapsed)
+            missing_item = _zero_item(
+                item_id,
+                row["description"],
+                "missing_svg",
+                elapsed,
+                apply_preprocess=preprocess_enabled,
+            )
             missing_item["category"] = row.get("category") or ""
             details.append(missing_item)
             continue
@@ -256,6 +297,7 @@ def score_results_dir(
             item_id=item_id,
             weights_dir=weights_dir,
             elapsed_seconds=elapsed,
+            apply_preprocess=preprocess_enabled,
         )
         scored["category"] = row.get("category") or ""
         scored["svg_path"] = str(svg_path)
@@ -284,6 +326,7 @@ def score_results_dir(
         "questions_path": str(resolved_questions) if resolved_questions else None,
         "results_dir": str(results_path),
         "descriptions": str(descriptions_csv),
+        "apply_preprocess": preprocess_enabled,
         "by_category": summarize_by_category(details),
     }
 
