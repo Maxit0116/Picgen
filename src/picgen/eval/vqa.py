@@ -15,7 +15,7 @@ import numpy as np
 from PIL import Image
 
 from picgen.eval.ocr import find_paligemma_dir, missing_ocr_models
-from picgen.runtime.offline import enable_offline_mode, resolve_weights_dir
+from picgen.runtime.offline import enable_offline_mode, paligemma_disabled, resolve_weights_dir
 
 COLOR_RGB = {
     "red": (214, 69, 69),
@@ -370,10 +370,13 @@ def proxy_question_score(image: Image.Image | np.ndarray, item: dict[str, Any]) 
 
 
 def _load_paligemma(weights_dir: str | Path | None = None):
-    cache_key = str(resolve_weights_dir(weights_dir))
+    cache_key = f"{resolve_weights_dir(weights_dir)}|disabled={paligemma_disabled()}"
     if cache_key in _VQA_CACHE:
         return _VQA_CACHE[cache_key]
     enable_offline_mode()
+    if paligemma_disabled():
+        _VQA_CACHE[cache_key] = None
+        return None
     model_dir = find_paligemma_dir(weights_dir)
     if model_dir is None:
         _VQA_CACHE[cache_key] = None

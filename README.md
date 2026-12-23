@@ -67,6 +67,16 @@ python scripts/eval.py \
   --output outputs/eval
 ```
 
+`--weights-dir` 一旦传入，评估和推理只在该目录及其标准子目录中查找权重，不会再回退到仓库默认的 `weights/`。未传 `--weights-dir` 时，仍按 `PICGEN_WEIGHTS`（或 `PICGEN_WEIGHTS_DIR`）以及默认 `weights/` 查找。
+
+16 GiB 机器若已下载 CLIP 与扩散权重、但不想加载约 18GB 的 PaliGemma 2 10B，可设置：
+
+```bash
+export PICGEN_DISABLE_PALIGEMMA=1
+```
+
+此时 OCR / VQA 使用离线代理分数，CLIP 审美和 `sd-turbo` 仍可走真实本地权重。`PICGEN_DISABLE_VQA_MODEL=1` 效果相同。
+
 ## 模拟提交
 
 ```bash

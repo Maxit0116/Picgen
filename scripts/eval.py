@@ -34,7 +34,14 @@ def parse_args() -> argparse.Namespace:
         help="Optional questions CSV/JSON/parquet, or a directory containing questions.csv/parquet",
     )
     parser.add_argument("--output", default="outputs/eval", help="Directory for metrics.json and details")
-    parser.add_argument("--weights-dir", default=None, help="Optional local weights directory")
+    parser.add_argument(
+        "--weights-dir",
+        default=None,
+        help=(
+            "Optional local weights directory. When set, only this directory is searched. "
+            "Set PICGEN_DISABLE_PALIGEMMA=1 to skip PaliGemma OCR/VQA and use proxy scores."
+        ),
+    )
     return parser.parse_args()
 
 
