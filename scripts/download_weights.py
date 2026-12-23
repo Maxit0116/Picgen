@@ -38,6 +38,9 @@ MODELS = {
     },
 }
 
+SD_FAMILY_MODELS = frozenset({"sd-turbo"})
+SDXL_FAMILY_MODELS = frozenset({"sdxl-turbo", "ssd-1b"})
+
 INFERENCE_FILES = (
     "model_index.json",
     "scheduler/scheduler_config.json",
@@ -53,6 +56,16 @@ INFERENCE_FILES = (
     "vae/diffusion_pytorch_model.fp16.safetensors",
 )
 
+# SDXL pipelines also need the second tokenizer / text encoder pair.
+SDXL_INFERENCE_FILES = INFERENCE_FILES + (
+    "tokenizer_2/merges.txt",
+    "tokenizer_2/special_tokens_map.json",
+    "tokenizer_2/tokenizer_config.json",
+    "tokenizer_2/vocab.json",
+    "text_encoder_2/config.json",
+    "text_encoder_2/model.fp16.safetensors",
+)
+
 HF_ALLOW_PATTERNS = [
     "model_index.json",
     "scheduler/*",
@@ -64,6 +77,40 @@ HF_ALLOW_PATTERNS = [
     "vae/config.json",
     "vae/*.safetensors",
 ]
+
+SDXL_HF_ALLOW_PATTERNS = [
+    "model_index.json",
+    "scheduler/*",
+    "tokenizer/*",
+    "tokenizer_2/*",
+    "text_encoder/config.json",
+    "text_encoder/*.safetensors",
+    "text_encoder_2/config.json",
+    "text_encoder_2/*.safetensors",
+    "unet/config.json",
+    "unet/*.safetensors",
+    "vae/config.json",
+    "vae/*.safetensors",
+]
+
+SDXL_COMPONENT_PREFIXES = (
+    "scheduler/",
+    "tokenizer/",
+    "tokenizer_2/",
+    "text_encoder/",
+    "text_encoder_2/",
+    "unet/",
+    "vae/",
+)
+
+_FP16_FALLBACKS = {
+    "text_encoder/model.fp16.safetensors": "text_encoder/model.safetensors",
+    "text_encoder_2/model.fp16.safetensors": "text_encoder_2/model.safetensors",
+    "unet/diffusion_pytorch_model.fp16.safetensors": "unet/diffusion_pytorch_model.safetensors",
+    "vae/diffusion_pytorch_model.fp16.safetensors": "vae/diffusion_pytorch_model.safetensors",
+}
+
+_OPTIONAL_WEIGHT_FILES = frozenset(_FP16_FALLBACKS)
 
 USER_AGENT = "picgen-weight-downloader/0.1"
 
@@ -244,27 +291,73 @@ def _download_url(url: str, destination: Path, expected_size: int | None, expect
     print(f"saved {destination} ({size} bytes)")
 
 
-def download_from_modelscope(repo_id: str, destination: Path, full: bool) -> None:
+def is_sdxl_family(model: str | None) -> bool:
+    return str(model or "").strip().lower() in SDXL_FAMILY_MODELS
+
+
+def inference_files_for_model(model: str | None) -> tuple[str, ...]:
+    if is_sdxl_family(model):
+        return SDXL_INFERENCE_FILES
+    return INFERENCE_FILES
+
+
+def allow_patterns_for_model(model: str | None) -> list[str]:
+    if is_sdxl_family(model):
+        return list(SDXL_HF_ALLOW_PATTERNS)
+    return list(HF_ALLOW_PATTERNS)
+
+
+def _keep_sdxl_inference_file(path: str) -> bool:
+    if path == "model_index.json":
+        return True
+    if not path.startswith(SDXL_COMPONENT_PREFIXES):
+        return False
+    name = Path(path).name.lower()
+    return not name.endswith((".bin", ".ckpt", ".onnx", ".msgpack", ".h5", ".ot", ".jpg", ".jpeg", ".png", ".md"))
+
+
+def _prefer_fp16_paths(paths: list[str], available: set[str]) -> list[str]:
+    selected: list[str] = []
+    for path in paths:
+        if path.endswith("/model.safetensors"):
+            fp16 = path[: -len("model.safetensors")] + "model.fp16.safetensors"
+            if fp16 in available:
+                continue
+        if path.endswith("/diffusion_pytorch_model.safetensors"):
+            fp16 = path[: -len("diffusion_pytorch_model.safetensors")] + "diffusion_pytorch_model.fp16.safetensors"
+            if fp16 in available:
+                continue
+        selected.append(path)
+    return selected
+
+
+def download_from_modelscope(repo_id: str, destination: Path, full: bool, model: str | None = None) -> None:
     files = _modelscope_files(repo_id)
     by_path = {item["Path"]: item for item in files}
-    wanted = list(by_path) if full else [path for path in INFERENCE_FILES if path in by_path]
-    if not full:
-        missing = [path for path in INFERENCE_FILES if path not in by_path]
-        # Fall back to fp32 component weights when an fp16 file is absent.
-        replacements = {
-            "text_encoder/model.fp16.safetensors": "text_encoder/model.safetensors",
-            "unet/diffusion_pytorch_model.fp16.safetensors": "unet/diffusion_pytorch_model.safetensors",
-            "vae/diffusion_pytorch_model.fp16.safetensors": "vae/diffusion_pytorch_model.safetensors",
-        }
+    available = set(by_path)
+    inference_files = inference_files_for_model(model)
+    if full:
+        wanted = list(by_path)
+    elif is_sdxl_family(model):
+        wanted = _prefer_fp16_paths(
+            [path for path in by_path if _keep_sdxl_inference_file(path)],
+            available,
+        )
+        # tokenizer_2 / text_encoder_2 directories must exist even if filenames vary.
+        if "model_index.json" not in available:
+            raise SystemExit(f"ModelScope repo {repo_id} is missing model_index.json")
+        if not any(path.startswith("tokenizer_2/") for path in available):
+            raise SystemExit(f"ModelScope repo {repo_id} is missing tokenizer_2/")
+        if not any(path.startswith("text_encoder_2/") for path in available):
+            raise SystemExit(f"ModelScope repo {repo_id} is missing text_encoder_2/")
+    else:
+        wanted = [path for path in inference_files if path in by_path]
+        missing = [path for path in inference_files if path not in by_path]
         for path in missing:
-            replacement = replacements.get(path)
+            replacement = _FP16_FALLBACKS.get(path)
             if replacement and replacement in by_path:
                 wanted.append(replacement)
-            elif path in {
-                "text_encoder/model.fp16.safetensors",
-                "unet/diffusion_pytorch_model.fp16.safetensors",
-                "vae/diffusion_pytorch_model.fp16.safetensors",
-            }:
+            elif path in _OPTIONAL_WEIGHT_FILES:
                 raise SystemExit(f"ModelScope repo {repo_id} is missing {path}")
 
     print(f"Downloading {len(wanted)} files from ModelScope {repo_id} -> {destination}")
@@ -276,7 +369,13 @@ def download_from_modelscope(repo_id: str, destination: Path, full: bool) -> Non
         _download_url(url, destination / path, size, sha)
 
 
-def download_from_huggingface(repo_id: str, destination: Path, revision: str | None, full: bool) -> None:
+def download_from_huggingface(
+    repo_id: str,
+    destination: Path,
+    revision: str | None,
+    full: bool,
+    model: str | None = None,
+) -> None:
     try:
         from huggingface_hub import snapshot_download
     except ImportError as exc:
@@ -291,19 +390,57 @@ def download_from_huggingface(repo_id: str, destination: Path, revision: str | N
         "revision": revision,
     }
     if not full:
-        kwargs["allow_patterns"] = HF_ALLOW_PATTERNS
+        kwargs["allow_patterns"] = allow_patterns_for_model(model)
         kwargs["ignore_patterns"] = ["*.bin", "*.ckpt", "sd_turbo.safetensors", "*.jpg", "*.png"]
     snapshot_download(**kwargs)
 
 
-def _snapshot_ready(destination: Path) -> bool:
+def _component_weights_ready(destination: Path, component: str) -> bool:
+    folder = destination / component
+    names = (
+        "model.fp16.safetensors",
+        "model.safetensors",
+        "diffusion_pytorch_model.fp16.safetensors",
+        "diffusion_pytorch_model.safetensors",
+    )
+    return any((folder / name).is_file() for name in names)
+
+
+def _sdxl_snapshot_ready(destination: Path) -> bool:
+    if not (destination / "tokenizer_2").is_dir():
+        return False
+    if not any((destination / "tokenizer_2").iterdir()):
+        return False
+    if not (destination / "text_encoder_2" / "config.json").is_file():
+        return False
+    return _component_weights_ready(destination, "text_encoder_2")
+
+
+def _looks_like_sdxl_snapshot(destination: Path) -> bool:
+    index_path = destination / "model_index.json"
+    if index_path.is_file():
+        try:
+            payload = json.loads(index_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            payload = {}
+        class_name = str(payload.get("_class_name") or "")
+        if "XL" in class_name or "xl" in class_name.lower():
+            return True
+    return (destination / "text_encoder_2").exists() or (destination / "tokenizer_2").exists()
+
+
+def _snapshot_ready(destination: Path, model: str | None = None) -> bool:
     if not (destination / "model_index.json").is_file():
         return False
     checks = [
         destination / "unet" / "diffusion_pytorch_model.fp16.safetensors",
         destination / "unet" / "diffusion_pytorch_model.safetensors",
     ]
-    return any(path.is_file() for path in checks)
+    if not any(path.is_file() for path in checks):
+        return False
+    if is_sdxl_family(model) or _looks_like_sdxl_snapshot(destination):
+        return _sdxl_snapshot_ready(destination)
+    return True
 
 
 def _wanted_eval_models(args: argparse.Namespace) -> list[str]:
@@ -513,12 +650,18 @@ def download_diffusion_model(args: argparse.Namespace, repo_root: Path) -> None:
     for source in sources:
         try:
             if source == "modelscope":
-                download_from_modelscope(spec["modelscope_id"], destination, full=args.full)
+                download_from_modelscope(
+                    spec["modelscope_id"], destination, full=args.full, model=args.model
+                )
             else:
                 download_from_huggingface(
-                    spec["repo_id"], destination, revision=args.revision, full=args.full
+                    spec["repo_id"],
+                    destination,
+                    revision=args.revision,
+                    full=args.full,
+                    model=args.model,
                 )
-            if _snapshot_ready(destination):
+            if _snapshot_ready(destination, model=args.model):
                 print(f"Ready: {destination}")
                 return
             errors.append(f"{source}: download finished but weights are incomplete")
