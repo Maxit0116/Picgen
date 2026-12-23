@@ -8,6 +8,7 @@ import time
 from typing import Any
 
 from picgen.generate.diffusion import find_local_model_dir
+from picgen.generate.llm_svg import llm_svg_available
 from picgen.runtime.offline import enable_offline_mode, resolve_weights_dir
 from picgen.runtime.timeout import run_with_timeout
 from picgen.svg.constraints import SVGConstraints
@@ -28,6 +29,46 @@ def diffusion_available(weights_dir: str | None = None) -> bool:
     return find_local_model_dir(resolve_weights_dir(weights_dir)) is not None
 
 
+class _VtracerDiffusionAdapter:
+    """Temporarily route pipeline raster conversion through the vtracer backend."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def generate(self, description: str, questions: list[dict[str, Any]] | None = None) -> str:
+        import picgen.generate.pipeline as pipeline_mod
+        from picgen.vectorize.vtracer_backend import image_to_svg_vtracer
+
+        original = pipeline_mod.image_to_svg
+
+        def _convert(image: Any, *args: Any, **kwargs: Any) -> str:
+            return image_to_svg_vtracer(image)
+
+        pipeline_mod.image_to_svg = _convert
+        try:
+            generate = self._inner.generate
+            try:
+                parameters = inspect.signature(generate).parameters
+            except (TypeError, ValueError):
+                parameters = {}
+            if questions is not None and "questions" in parameters:
+                return generate(description, questions=questions)
+            return generate(description)
+        finally:
+            pipeline_mod.image_to_svg = original
+
+    def cancel_generation(self) -> None:
+        cancel = getattr(self._inner, "cancel_generation", None)
+        if callable(cancel):
+            cancel()
+
+    def best_completed_svg(self) -> str | None:
+        getter = getattr(self._inner, "best_completed_svg", None)
+        if not callable(getter):
+            return None
+        return getter()
+
+
 class Model:
     """Generate a legal SVG string for one English description."""
 
@@ -36,6 +77,7 @@ class Model:
         backend: str = "auto",
         timeout_seconds: float = 240.0,
         weights_dir: str | None = None,
+        vectorizer: str = "opencv",
         **backend_kwargs: Any,
     ) -> None:
         enable_offline_mode()
@@ -43,9 +85,20 @@ class Model:
         self.weights_dir = weights_dir
         self.backend_kwargs = backend_kwargs
         self.questions = backend_kwargs.get("questions")
+        self.vectorizer = self._resolve_vectorizer(
+            backend_kwargs.pop("vectorizer", vectorizer)
+        )
         self.backend_name = self._resolve_backend(backend)
         self._backend = self._load_backend(self.backend_name)
         self._constraints = SVGConstraints()
+
+    def _resolve_vectorizer(self, vectorizer: str) -> str:
+        name = "opencv" if vectorizer is None else str(vectorizer).strip().lower()
+        if name in {"", "auto", "opencv"}:
+            return "opencv"
+        if name == "vtracer":
+            return "vtracer"
+        raise ValueError(f"Unknown vectorizer: {vectorizer}")
 
     def _resolve_backend(self, backend: str) -> str:
         if backend == "auto":
@@ -57,12 +110,20 @@ class Model:
             from picgen.generate.template import TemplateBackend
 
             return TemplateBackend()
+        if backend == "llm":
+            from picgen.generate.llm_svg import LLMSVGBackend
+
+            kwargs = dict(self.backend_kwargs)
+            return LLMSVGBackend(weights_dir=self.weights_dir, **kwargs)
         if backend == "diffusion":
             from picgen.generate.pipeline import DiffusionSvgBackend
 
             kwargs = dict(self.backend_kwargs)
             kwargs.setdefault("candidates", DEFAULT_DIFFUSION_CANDIDATES)
-            return DiffusionSvgBackend(weights_dir=self.weights_dir, **kwargs)
+            loaded = DiffusionSvgBackend(weights_dir=self.weights_dir, **kwargs)
+            if self.vectorizer == "vtracer":
+                return _VtracerDiffusionAdapter(loaded)
+            return loaded
         raise ValueError(f"Unknown backend: {backend}")
 
     def predict(self, description: str, questions: list[dict[str, Any]] | None = None) -> str:
@@ -142,3 +203,7 @@ class Model:
         if isinstance(svg, str) and self._constraints.is_valid(svg):
             return svg
         return None
+
+
+# Re-export availability helpers for callers that only import Model.
+__all__ = ["Model", "diffusion_available", "llm_svg_available"]
