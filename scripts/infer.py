@@ -10,7 +10,7 @@ import logging
 import time
 from pathlib import Path
 
-from picgen.model import Model
+from picgen.model import DEFAULT_DIFFUSION_CANDIDATES, Model
 from picgen.runtime.offline import enable_offline_mode
 from picgen.svg.render import svg_to_png
 
@@ -24,7 +24,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--timeout", type=float, default=240.0)
     parser.add_argument("--weights-dir", default=None)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--candidates", type=int, default=1)
+    parser.add_argument("--candidates", type=int, default=DEFAULT_DIFFUSION_CANDIDATES)
     return parser.parse_args()
 
 

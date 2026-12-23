@@ -49,13 +49,13 @@ a395a3,Is brown part of the pattern?,"[""no"", ""yes""]",no
 a395a3,What is one of the colors of the checkered pattern?,"[""black"", ""blue"", ""green"", ""red""]",black
 ad4c5c,Is the image depicting a nighttime scene?,"[""no"", ""yes""]",yes
 ad4c5c,Is the image depicting a daytime scene?,"[""no"", ""yes""]",no
-ad4c5c,What covers the peaks?,"[""forest"", ""grass"", ""sand"", ""snow""]",snow
-ad4c5c,Are stars visible in the sky?,"[""no"", ""yes""]",yes
-local13,What color are the triangles?,"[""azure"", ""green"", ""khaki"", ""red""]",khaki
-local13,What shape do the azure elements resemble?,"[""crescents"", ""rectangles"", ""squares"", ""triangles""]",crescents
-local13,Are khaki triangles present?,"[""no"", ""yes""]",yes
-local13,Are the shapes photographic?,"[""no"", ""yes""]",no
-local14,What color is the dodecahedron?,"[""blue"", ""green"", ""maroon"", ""red""]",maroon
-local14,What color are the threads?,"[""black"", ""pink"", ""teal"", ""yellow""]",teal
-local14,Is a dodecahedron depicted?,"[""no"", ""yes""]",yes
-local14,Are the threads interwoven with the solid?,"[""no"", ""yes""]",yes
+ad4c5c,Are there peaks visible in the image?,"[""no"", ""yes""]",yes
+ad4c5c,Is the night sky depicted as cloudy?,"[""no"", ""yes""]",no
+b679e3,Are there any azure colored spirals?,"[""no"", ""yes""]",no
+b679e3,Are there any crescent shapes present?,"[""no"", ""yes""]",yes
+b679e3,What color are some of the shapes?,"[""black"", ""khaki"", ""orange"", ""white""]",khaki
+b679e3,What shape are some of the khaki forms?,"[""circles"", ""pentagons"", ""squares"", ""triangles""]",triangles
+f16e62,Are the threads colored pink?,"[""no"", ""yes""]",no
+f16e62,Is there a triangle interwoven with teal threads?,"[""no"", ""yes""]",no
+f16e62,Is there anything maroon in the image?,"[""no"", ""yes""]",yes
+f16e62,Are there any teal elements in the image?,"[""no"", ""yes""]",yes

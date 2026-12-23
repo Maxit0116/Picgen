@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 STYLE_SUFFIX = (
     "flat vector illustration, solid fills, hard edges, clean geometric shapes, "
     "simple composition, limited color palette, no text, no letters, no watermark, "
@@ -10,10 +12,43 @@ STYLE_SUFFIX = (
 
 NEGATIVE_PROMPT = (
     "text, letters, words, caption, watermark, signature, logo, typography, "
+    "label, title, writing, alphabet, lettering, subtitle, numbers as text, "
     "photorealism, photorealistic, photograph, photo, realistic, 3d render, "
     "soft focus, blurry, noisy, grain, jpeg artifacts, extra details, "
     "people, person, face, mannequin, model wearing"
 )
+
+KNOWN_CATEGORIES = (
+    "landscapes",
+    "abstract",
+    "fashion",
+    "animals",
+    "plants",
+    "food",
+    "tools",
+    "vehicles",
+    "furniture",
+)
+
+_CATEGORY_ALIASES = {
+    "landscape": "landscapes",
+    "landscapes": "landscapes",
+    "scenery": "landscapes",
+    "abstract": "abstract",
+    "fashion": "fashion",
+    "clothing": "fashion",
+    "garment": "fashion",
+    "animal": "animals",
+    "animals": "animals",
+    "plant": "plants",
+    "plants": "plants",
+    "food": "food",
+    "tool": "tools",
+    "tools": "tools",
+    "vehicle": "vehicles",
+    "vehicles": "vehicles",
+    "furniture": "furniture",
+}
 
 _CLOTHING_WORDS = (
     "coat",
@@ -26,25 +61,307 @@ _CLOTHING_WORDS = (
     "skirt",
     "trousers",
     "sweater",
+    "blazer",
+    "vest",
+    "boots",
+    "sundress",
+    "cardigan",
+    "blouse",
+    "fedora",
+    "loafers",
+    "tote",
 )
 
+_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "fashion": _CLOTHING_WORDS
+    + (
+        "wool",
+        "linen",
+        "denim",
+        "silk",
+        "suede",
+        "leather",
+        "corduroy",
+        "outfit",
+        "garment",
+    ),
+    "animals": (
+        "fox",
+        "owl",
+        "frog",
+        "turtle",
+        "cat",
+        "hedgehog",
+        "swan",
+        "swans",
+        "bird",
+        "dog",
+        "horse",
+        "fish",
+        "deer",
+        "rabbit",
+        "bear",
+        "wolf",
+        "lion",
+        "tiger",
+        "animal",
+    ),
+    "plants": (
+        "fern",
+        "sunflower",
+        "lavender",
+        "bonsai",
+        "cactus",
+        "monstera",
+        "flower",
+        "flowers",
+        "leaf",
+        "leaves",
+        "plant",
+        "potted",
+        "stalks",
+        "stems",
+        "fronds",
+    ),
+    "food": (
+        "soup",
+        "bread",
+        "tart",
+        "carrots",
+        "pancakes",
+        "berries",
+        "cake",
+        "fruit",
+        "meal",
+        "bowl of",
+        "loaf",
+        "food",
+        "cheese",
+        "coffee",
+        "tea",
+    ),
+    "tools": (
+        "hammer",
+        "shears",
+        "compass",
+        "wrench",
+        "paintbrush",
+        "ruler",
+        "screwdriver",
+        "pliers",
+        "saw",
+        "tool",
+        "tools",
+    ),
+    "vehicles": (
+        "bicycle",
+        "rowboat",
+        "tram",
+        "sailboat",
+        "locomotive",
+        "train",
+        "car",
+        "boat",
+        "ship",
+        "bus",
+        "truck",
+        "vehicle",
+        "bike",
+    ),
+    "furniture": (
+        "desk",
+        "armchair",
+        "table",
+        "bookshelf",
+        "rocking chair",
+        "bench",
+        "chair",
+        "sofa",
+        "cabinet",
+        "furniture",
+        "stool",
+    ),
+    "abstract": (
+        "rectangles",
+        "rectangle",
+        "pyramids",
+        "pyramid",
+        "trapezoids",
+        "trapezoid",
+        "triangles",
+        "triangle",
+        "crescents",
+        "crescent",
+        "dodecahedron",
+        "circles",
+        "hexagons",
+        "diamonds",
+        "spiral",
+        "grid",
+        "geometric",
+        "lattice",
+        "cubes",
+        "rings",
+        "abstract",
+    ),
+    "landscapes": (
+        "forest",
+        "lighthouse",
+        "ocean",
+        "lagoon",
+        "plain",
+        "peaks",
+        "mountain",
+        "canyon",
+        "waterfall",
+        "shoreline",
+        "meadow",
+        "desert",
+        "river",
+        "marsh",
+        "lake",
+        "valley",
+        "horizon",
+        "landscape",
+        "night over",
+        "cloudy sky",
+        "wheat fields",
+        "bamboo grove",
+        "cliffside",
+        "orchard",
+        "ravine",
+        "mesa",
+        "dusk",
+        "starlit",
+    ),
+}
 
-def build_prompt(description: str) -> str:
+_CATEGORY_PROMPT_EXTRAS: dict[str, tuple[str, ...]] = {
+    "landscapes": (
+        "wide establishing landscape",
+        "clear horizon and layered depth",
+        "simple sky and ground planes",
+        "natural limited palette",
+    ),
+    "abstract": (
+        "geometric abstract composition",
+        "bold flat color blocks",
+        "no scenery, shapes only",
+        "balanced negative space",
+    ),
+    "fashion": (
+        "isolated garment only",
+        "product shot",
+        "empty background",
+        "centered clothing item",
+    ),
+    "animals": (
+        "single animal as the clear subject",
+        "simple uncluttered background",
+        "readable silhouette",
+        "centered wildlife illustration",
+    ),
+    "plants": (
+        "botanical illustration",
+        "centered plant or flower",
+        "simple pot or ground plane",
+        "clean leaf shapes",
+    ),
+    "food": (
+        "plated food still life",
+        "simple table surface",
+        "appetizing flat colors",
+        "centered dish",
+    ),
+    "tools": (
+        "isolated tool product shot",
+        "empty background",
+        "clear mechanical silhouette",
+        "centered object",
+    ),
+    "vehicles": (
+        "side view of the vehicle",
+        "simple background",
+        "recognizable silhouette",
+        "centered transport illustration",
+    ),
+    "furniture": (
+        "isolated furniture piece",
+        "simple empty room or backdrop",
+        "clear furniture silhouette",
+        "centered object",
+    ),
+}
+
+def _normalize_category(category: str | None) -> str | None:
+    if category is None:
+        return None
+    key = str(category).strip().lower()
+    if not key:
+        return None
+    return _CATEGORY_ALIASES.get(key)
+
+
+def _keyword_hits(text: str, keywords: tuple[str, ...]) -> int:
+    hits = 0
+    for keyword in keywords:
+        if " " in keyword:
+            if keyword in text:
+                hits += 2
+        elif re.search(rf"\b{re.escape(keyword)}\b", text):
+            hits += 1
+    return hits
+
+
+def classify_category(description: str, category: str | None = None) -> str:
+    """Return a contest category from an explicit label or light English keywords."""
+    explicit = _normalize_category(category)
+    if explicit:
+        return explicit
+
+    text = "" if description is None else str(description).strip().lower()
+    if not text:
+        return "general"
+
+    scores = {name: _keyword_hits(text, keywords) for name, keywords in _CATEGORY_KEYWORDS.items()}
+    best_name = max(scores, key=lambda name: (scores[name], -KNOWN_CATEGORIES.index(name)))
+    if scores[best_name] <= 0:
+        return "general"
+    return best_name
+
+
+def build_prompt(description: str, category: str | None = None) -> str:
     """Wrap a user description with a flat vector illustration style."""
     text = "" if description is None else str(description).strip()
     if not text:
-        return STYLE_SUFFIX
+        routed = _normalize_category(category)
+        extras = [STYLE_SUFFIX]
+        if routed and routed in _CATEGORY_PROMPT_EXTRAS:
+            extras.extend(_CATEGORY_PROMPT_EXTRAS[routed])
+        return ", ".join(extras)
+
     extras = [STYLE_SUFFIX]
     lowered = text.lower()
+    routed = classify_category(text, category)
+    if routed in _CATEGORY_PROMPT_EXTRAS:
+        extras.extend(_CATEGORY_PROMPT_EXTRAS[routed])
     if any(word in lowered for word in _CLOTHING_WORDS):
         extras.append("isolated garment only, product shot, empty background")
     if "plain" in lowered:
         extras.append("wide empty landscape, open horizon")
     if "checkered" in lowered or "checker" in lowered:
         extras.append("the garment itself has a checker pattern")
-    return f"{text}, {', '.join(extras)}"
+    # Keep insertion order while dropping duplicate hint fragments.
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in extras:
+        if item not in seen:
+            deduped.append(item)
+            seen.add(item)
+    return f"{text}, {', '.join(deduped)}"
 
 
-def build_negative_prompt() -> str:
+def build_negative_prompt(category: str | None = None) -> str:
     """Return the shared negative prompt that suppresses text and photorealism."""
+    _ = category  # reserved for future category-specific negatives; signature stays compatible
     return NEGATIVE_PROMPT
