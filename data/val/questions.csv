@@ -1,0 +1,321 @@
+id,question,choices,answer
+val0001,Is the canyon misty?,"[""yes"", ""no""]",yes
+val0001,Is the canyon shown as dry and sunny?,"[""yes"", ""no""]",no
+val0001,What is falling in the canyon?,"[""a thin waterfall"", ""heavy snow"", ""blowing sand"", ""dry leaves""]",a thin waterfall
+val0001,What covers some of the rock?,"[""wet moss"", ""fresh paint"", ""deep snow"", ""dry sand""]",wet moss
+val0002,Are the wheat fields rolling?,"[""yes"", ""no""]",yes
+val0002,Is the sky described as a clear night?,"[""yes"", ""no""]",no
+val0002,What covers the fields?,"[""wheat"", ""snow"", ""sand"", ""water""]",wheat
+val0002,How is the morning sky described?,"[""pale and cloudy"", ""starlit"", ""storm-black"", ""sunset orange""]",pale and cloudy
+val0003,Is the shoreline rocky?,"[""yes"", ""no""]",yes
+val0003,Are the tide pools reflecting a bright sunset?,"[""yes"", ""no""]",no
+val0003,What is on the shoreline?,"[""tide pools"", ""a lighthouse"", ""pine trees"", ""a train""]",tide pools
+val0003,What color is the reflected sky?,"[""gray"", ""crimson"", ""gold"", ""green""]",gray
+val0004,Is this an alpine meadow?,"[""yes"", ""no""]",yes
+val0004,Are the wildflowers described as purple?,"[""yes"", ""no""]",no
+val0004,What color are the wildflowers?,"[""yellow"", ""black"", ""blue"", ""white""]",yellow
+val0004,What recently happened in the meadow?,"[""rain"", ""a snowfall"", ""a fire"", ""a drought""]",rain
+val0005,Is the arch made of sandstone?,"[""yes"", ""no""]",yes
+val0005,Is the evening sky described as stormy?,"[""yes"", ""no""]",no
+val0005,What color is the sandstone arch?,"[""red"", ""blue"", ""green"", ""white""]",red
+val0005,What stands against the sky?,"[""a sandstone arch"", ""a lighthouse"", ""a barn"", ""a tower""]",a sandstone arch
+val0006,Is the bamboo grove dense?,"[""yes"", ""no""]",yes
+val0006,Is the grove shown at night without sunlight?,"[""yes"", ""no""]",no
+val0006,What fills the grove?,"[""bamboo stalks"", ""pine trees"", ""cactus"", ""wheat""]",bamboo stalks
+val0006,How is the sunlight described?,"[""pale"", ""neon"", ""crimson"", ""absent""]",pale
+val0007,Is the mountain lake frozen?,"[""yes"", ""no""]",yes
+val0007,Are the pines described as tropical palms?,"[""yes"", ""no""]",no
+val0007,What rings the lake?,"[""dark pine trees"", ""city buildings"", ""sand dunes"", ""cactus""]",dark pine trees
+val0007,What is on the pine trees?,"[""snow dust"", ""flowers"", ""fruit"", ""vines""]",snow dust
+val0008,Is the mesa in a desert?,"[""yes"", ""no""]",yes
+val0008,Is the scene set at midnight?,"[""yes"", ""no""]",no
+val0008,What color does the mesa glow?,"[""orange"", ""blue"", ""green"", ""white""]",orange
+val0008,When is the scene set?,"[""golden hour"", ""midnight"", ""noon fog"", ""dawn rain""]",golden hour
+val0009,Is the river winding?,"[""yes"", ""no""]",yes
+val0009,Are the hills covered in snow rather than autumn trees?,"[""yes"", ""no""]",no
+val0009,What cuts through the hills?,"[""a winding river"", ""a railway"", ""a wall"", ""a road""]",a winding river
+val0009,What covers the hills?,"[""autumn trees"", ""bare ice"", ""city blocks"", ""sand""]",autumn trees
+val0010,Is the marsh quiet?,"[""yes"", ""no""]",yes
+val0010,Is the water described as crashing waves?,"[""yes"", ""no""]",no
+val0010,What grows in the marsh?,"[""tall reeds"", ""pine trees"", ""cactus"", ""wheat""]",tall reeds
+val0010,How is the water described?,"[""perfectly still"", ""stormy"", ""frozen solid"", ""boiling""]",perfectly still
+val0011,Is the lake inside a volcanic crater?,"[""yes"", ""no""]",yes
+val0011,Is the sky described as clear and cloudless?,"[""yes"", ""no""]",no
+val0011,What kind of lake is shown?,"[""a crater lake"", ""a lagoon"", ""a swimming pool"", ""a frozen pond""]",a crater lake
+val0011,What is in the sky?,"[""heavy storm clouds"", ""a clear moon"", ""no clouds"", ""sunrise gold""]",heavy storm clouds
+val0012,Is the path on a cliffside?,"[""yes"", ""no""]",yes
+val0012,Is the path beside a quiet desert?,"[""yes"", ""no""]",no
+val0012,What is below the path?,"[""crashing ocean waves"", ""a forest floor"", ""a wheat field"", ""a city street""]",crashing ocean waves
+val0012,How is the path described?,"[""narrow"", ""wide"", ""underground"", ""indoor""]",narrow
+val0013,Is the orchard moonlit?,"[""yes"", ""no""]",yes
+val0013,Are the trees described as full of summer leaves?,"[""yes"", ""no""]",no
+val0013,What kind of trees are in the orchard?,"[""bare trees"", ""palm trees"", ""bamboo"", ""cactus""]",bare trees
+val0013,What covers the ground?,"[""frost"", ""sand"", ""water"", ""flowers""]",frost
+val0014,Is the waterfall moss-covered?,"[""yes"", ""no""]",yes
+val0014,Does the waterfall spill onto an open desert?,"[""yes"", ""no""]",no
+val0014,Where does the waterfall spill?,"[""a shaded ravine"", ""a city street"", ""a wheat field"", ""a rooftop""]",a shaded ravine
+val0014,What covers the waterfall?,"[""moss"", ""snow paint"", ""sand"", ""cloth""]",moss
+val0015,Are the circles overlapping?,"[""yes"", ""no""]",yes
+val0015,Are the circles crimson?,"[""yes"", ""no""]",no
+val0015,What color are the circles?,"[""cyan"", ""black"", ""gold"", ""red""]",cyan
+val0015,What color is the background?,"[""cream"", ""black"", ""navy"", ""rust""]",cream
+val0016,Are the gold lines thin?,"[""yes"", ""no""]",yes
+val0016,Is the ground color described as cream?,"[""yes"", ""no""]",no
+val0016,What forms the lattice?,"[""thin gold lines"", ""thick red bars"", ""green dots"", ""white cubes""]",thin gold lines
+val0016,What color sits behind the lattice?,"[""deep navy"", ""cream"", ""lime"", ""white""]",deep navy
+val0017,Are the ribbons swirling?,"[""yes"", ""no""]",yes
+val0017,Is the void described as white?,"[""yes"", ""no""]",no
+val0017,What color are the ribbons?,"[""emerald"", ""khaki"", ""ivory"", ""gray""]",emerald
+val0017,What do the ribbons wrap around?,"[""a black void"", ""a gold cube"", ""a white disk"", ""a red star""]",a black void
+val0018,Are the cubes stacked?,"[""yes"", ""no""]",yes
+val0018,Are the cubes described as cyan?,"[""yes"", ""no""]",no
+val0018,What color are the cubes?,"[""ochre"", ""navy"", ""lime"", ""white""]",ochre
+val0018,What do the cubes recede into?,"[""a dusty haze"", ""clear water"", ""a forest"", ""a night sky""]",a dusty haze
+val0019,Are the lightning bolts jagged?,"[""yes"", ""no""]",yes
+val0019,Are the bolts described as gold?,"[""yes"", ""no""]",no
+val0019,What color are the lightning bolts?,"[""white"", ""green"", ""blue"", ""red""]",white
+val0019,What color is the field behind them?,"[""charcoal"", ""cream"", ""yellow"", ""pink""]",charcoal
+val0020,Are the rings concentric?,"[""yes"", ""no""]",yes
+val0020,Is the center described as navy?,"[""yes"", ""no""]",no
+val0020,What color are the rings?,"[""rose"", ""black"", ""teal"", ""khaki""]",rose
+val0020,What color is the center?,"[""lime"", ""white"", ""gold"", ""brown""]",lime
+val0021,Are the dots scattered?,"[""yes"", ""no""]",yes
+val0021,Do the dots form a rigid square grid?,"[""yes"", ""no""]",no
+val0021,What color are the dots?,"[""ivory"", ""crimson"", ""navy"", ""black""]",ivory
+val0021,What shape do the dots form?,"[""a loose inward spiral"", ""a straight line"", ""a cube"", ""a triangle""]",a loose inward spiral
+val0022,Are the hexagons interlocking?,"[""yes"", ""no""]",yes
+val0022,Are the hexagons described as magenta?,"[""yes"", ""no""]",no
+val0022,What shapes are tiled?,"[""hexagons"", ""circles"", ""stars"", ""crescents""]",hexagons
+val0022,What color is the field?,"[""warm sand"", ""deep navy"", ""black"", ""lime""]",warm sand
+val0023,Is there a single spiral?,"[""yes"", ""no""]",yes
+val0023,Is the background described as cream?,"[""yes"", ""no""]",no
+val0023,What color is the spiral?,"[""saffron"", ""teal"", ""white"", ""violet""]",saffron
+val0023,How is the black background described?,"[""matte"", ""glossy silver"", ""transparent"", ""striped""]",matte
+val0024,Are the violet planes translucent?,"[""yes"", ""no""]",yes
+val0024,Do the planes meet at a soft curve rather than a sharp angle?,"[""yes"", ""no""]",no
+val0024,What color are the planes?,"[""violet"", ""ochre"", ""khaki"", ""green""]",violet
+val0024,How do the planes cross?,"[""at a sharp angle"", ""as parallel stripes"", ""as a circle"", ""as dots""]",at a sharp angle
+val0025,Are the bands wavy?,"[""yes"", ""no""]",yes
+val0025,Is the wash described as charcoal?,"[""yes"", ""no""]",no
+val0025,What color are the bands?,"[""coral"", ""navy"", ""black"", ""lime""]",coral
+val0025,What do the bands drift across?,"[""a pale blue wash"", ""a red grid"", ""a gold cube"", ""bare wood""]",a pale blue wash
+val0026,Are the diamonds clustered?,"[""yes"", ""no""]",yes
+val0026,Are the outlines described as thick white?,"[""yes"", ""no""]",no
+val0026,What color are the diamonds?,"[""amber"", ""teal"", ""ivory"", ""navy""]",amber
+val0026,What outlines the diamonds?,"[""thin black lines"", ""gold dots"", ""no lines"", ""red dashes""]",thin black lines
+val0027,Is the checker tight?,"[""yes"", ""no""]",yes
+val0027,Are the squares described as crimson and gold?,"[""yes"", ""no""]",no
+val0027,Which two square colors are named?,"[""indigo and pearl"", ""red and green"", ""black and gold"", ""cyan and rust""]",indigo and pearl
+val0027,What pattern do the squares form?,"[""a checker"", ""a spiral"", ""a single ring"", ""scattered dots""]",a checker
+val0028,Are the strokes looping?,"[""yes"", ""no""]",yes
+val0028,Is the wash described as pale blue?,"[""yes"", ""no""]",no
+val0028,What color are the strokes?,"[""mint-green"", ""black"", ""gold"", ""navy""]",mint-green
+val0028,What are the strokes layered over?,"[""a rust wash"", ""a cream grid"", ""bare white"", ""a night sky""]",a rust wash
+val0029,Is the blazer made of wool?,"[""yes"", ""no""]",yes
+val0029,Is the blazer described as navy?,"[""yes"", ""no""]",no
+val0029,What color is the blazer?,"[""camel"", ""black"", ""red"", ""white""]",camel
+val0029,What kind of buttons are on the blazer?,"[""dark horn buttons"", ""silver zippers"", ""plastic snaps"", ""no buttons""]",dark horn buttons
+val0030,Are the trousers wide-leg?,"[""yes"", ""no""]",yes
+val0030,Are the trousers described as leather?,"[""yes"", ""no""]",no
+val0030,What fabric are the trousers?,"[""linen"", ""wool"", ""silk"", ""denim""]",linen
+val0030,What color are the trousers?,"[""pale sage green"", ""black"", ""crimson"", ""navy""]",pale sage green
+val0031,Is the vest quilted?,"[""yes"", ""no""]",yes
+val0031,Is the vest described as sleeveless with a low scoop neck?,"[""yes"", ""no""]",no
+val0031,What color is the vest?,"[""navy"", ""camel"", ""white"", ""red""]",navy
+val0031,What kind of collar does the vest have?,"[""a tall stand-up collar"", ""no collar"", ""a wide sailor collar"", ""a fur hood""]",a tall stand-up collar
+val0032,Are the boots made of suede?,"[""yes"", ""no""]",yes
+val0032,Are the boots described as tall knee-high boots?,"[""yes"", ""no""]",no
+val0032,What color are the boots?,"[""brown"", ""white"", ""red"", ""silver""]",brown
+val0032,What kind of heel do the boots have?,"[""a low stacked heel"", ""a stiletto heel"", ""no heel at all"", ""a platform wedge""]",a low stacked heel
+val0033,Is the sundress made of cotton?,"[""yes"", ""no""]",yes
+val0033,Is the sundress described as plain black wool?,"[""yes"", ""no""]",no
+val0033,What pattern is on the sundress?,"[""floral"", ""checkered"", ""striped"", ""solid gray""]",floral
+val0033,What kind of sleeves does it have?,"[""short puff sleeves"", ""long fitted sleeves"", ""no sleeves"", ""bell sleeves""]",short puff sleeves
+val0034,Is the sweater a turtleneck?,"[""yes"", ""no""]",yes
+val0034,Is the sweater described as cream colored?,"[""yes"", ""no""]",no
+val0034,What color is the sweater?,"[""charcoal"", ""white"", ""yellow"", ""pink""]",charcoal
+val0034,What is ribbed on the sweater?,"[""the cuffs"", ""the hem only as lace"", ""nothing"", ""the collar as fur""]",the cuffs
+val0035,Is the skirt pleated?,"[""yes"", ""no""]",yes
+val0035,Is the skirt described as a mini skirt?,"[""yes"", ""no""]",no
+val0035,What length is the skirt?,"[""midi"", ""mini"", ""floor-length train"", ""shorts""]",midi
+val0035,What color is the fabric?,"[""dusty rose"", ""black"", ""navy"", ""lime""]",dusty rose
+val0036,Is the tote made of canvas?,"[""yes"", ""no""]",yes
+val0036,Are the handles described as chain metal?,"[""yes"", ""no""]",no
+val0036,What color or finish is the canvas?,"[""natural"", ""neon pink"", ""black patent"", ""silver""]",natural
+val0036,What are the handles made of?,"[""leather"", ""rope"", ""plastic"", ""wood""]",leather
+val0037,Is the shirt striped?,"[""yes"", ""no""]",yes
+val0037,Is the shirt described as solid black wool?,"[""yes"", ""no""]",no
+val0037,What colors are the stripes?,"[""blue and white"", ""red and gold"", ""black only"", ""green and yellow""]",blue and white
+val0037,How are the sleeves worn?,"[""rolled"", ""buttoned long"", ""cut off"", ""puffed""]",rolled
+val0038,Is the cardigan made of merino?,"[""yes"", ""no""]",yes
+val0038,Are the buttons described as metal snaps?,"[""yes"", ""no""]",no
+val0038,What color is the cardigan?,"[""cream"", ""charcoal"", ""navy"", ""red""]",cream
+val0038,What kind of buttons does it have?,"[""wooden toggle buttons"", ""silver zippers"", ""no closures"", ""pearl snaps""]",wooden toggle buttons
+val0039,Is the denim jacket faded?,"[""yes"", ""no""]",yes
+val0039,Is the jacket described as bright orange corduroy?,"[""yes"", ""no""]",no
+val0039,What metal details close the jacket?,"[""copper rivets"", ""gold zippers"", ""plastic snaps"", ""wooden toggles""]",copper rivets
+val0039,What fabric is the jacket?,"[""denim"", ""silk"", ""linen"", ""velvet""]",denim
+val0040,Is the blouse made of silk?,"[""yes"", ""no""]",yes
+val0040,Is the blouse described as a hooded sweatshirt?,"[""yes"", ""no""]",no
+val0040,What color is the blouse?,"[""pale"", ""black"", ""crimson"", ""navy""]",pale
+val0040,What is at the neck of the blouse?,"[""a bow"", ""a fur collar"", ""a zipper"", ""a scarf""]",a bow
+val0041,Is the fedora made of felt?,"[""yes"", ""no""]",yes
+val0041,Is the brim described as extra wide?,"[""yes"", ""no""]",no
+val0041,What color is the fedora?,"[""charcoal"", ""white"", ""red"", ""cream""]",charcoal
+val0041,How is the brim described?,"[""narrow and stitched"", ""wide and floppy"", ""missing"", ""fur-lined""]",narrow and stitched
+val0042,Are the loafers made of leather?,"[""yes"", ""no""]",yes
+val0042,Are the loafers described as black hiking boots?,"[""yes"", ""no""]",no
+val0042,What color are the loafers?,"[""cream"", ""navy"", ""red"", ""black""]",cream
+val0042,What detail is on the fronts?,"[""tassels"", ""laces"", ""buckles only"", ""fur trim""]",tassels
+val0043,Is the fox asleep?,"[""yes"", ""no""]",yes
+val0043,Is the fox standing in a river?,"[""yes"", ""no""]",no
+val0043,What animal is shown?,"[""a fox"", ""an owl"", ""a turtle"", ""a cat""]",a fox
+val0043,Where is the fox?,"[""on a mossy fallen log"", ""on a windowsill"", ""in a pond"", ""on a fence post""]",on a mossy fallen log
+val0044,Is the owl perched?,"[""yes"", ""no""]",yes
+val0044,Is the owl flying over the ocean?,"[""yes"", ""no""]",no
+val0044,What kind of owl is shown?,"[""a barn owl"", ""a snowy owl"", ""an eagle"", ""a crow""]",a barn owl
+val0044,Where is the owl perched?,"[""a wooden fence post"", ""a mossy log"", ""a lily pad"", ""a windowsill""]",a wooden fence post
+val0045,Is the frog spotted?,"[""yes"", ""no""]",yes
+val0045,Is the frog sitting on a rock in a desert?,"[""yes"", ""no""]",no
+val0045,What color is the frog?,"[""green"", ""red"", ""white"", ""black""]",green
+val0045,Where is the frog sitting?,"[""a round lily pad"", ""a fence post"", ""a windowsill"", ""a fallen log""]",a round lily pad
+val0046,Is the turtle a sea turtle?,"[""yes"", ""no""]",yes
+val0046,Is the turtle resting on dry sand?,"[""yes"", ""no""]",no
+val0046,What is the turtle doing?,"[""gliding through water"", ""sleeping on a log"", ""sitting on a pad"", ""perched on a post""]",gliding through water
+val0046,How is the water described?,"[""clear and turquoise"", ""muddy brown"", ""frozen"", ""dark and stormy""]",clear and turquoise
+val0047,Is the cat a tabby?,"[""yes"", ""no""]",yes
+val0047,Is the cat swimming in a pond?,"[""yes"", ""no""]",no
+val0047,What pattern is on the cat?,"[""striped"", ""solid white"", ""spotted like a frog"", ""plain black""]",striped
+val0047,Where is the cat curled?,"[""a sunny windowsill"", ""a lily pad"", ""a fence post"", ""a mossy log""]",a sunny windowsill
+val0048,Is the hedgehog small?,"[""yes"", ""no""]",yes
+val0048,Is the hedgehog swimming in clear water?,"[""yes"", ""no""]",no
+val0048,What animal is walking?,"[""a hedgehog"", ""a fox"", ""an owl"", ""a swan""]",a hedgehog
+val0048,What is the hedgehog walking among?,"[""fallen oak leaves"", ""snow drifts"", ""sand dunes"", ""reeds""]",fallen oak leaves
+val0049,Are there two swans?,"[""yes"", ""no""]",yes
+val0049,Are the swans described as black?,"[""yes"", ""no""]",no
+val0049,What color are the swans?,"[""white"", ""black"", ""red"", ""brown""]",white
+val0049,Where are the swans floating?,"[""a still dark pond"", ""a river rapid"", ""the open ocean"", ""a fountain""]",a still dark pond
+val0050,Is the fern in a pot?,"[""yes"", ""no""]",yes
+val0050,Is the fern described as a cactus?,"[""yes"", ""no""]",no
+val0050,What plant is shown?,"[""a fern"", ""a sunflower"", ""lavender"", ""a bonsai pine""]",a fern
+val0050,How are the fronds described?,"[""long and arching"", ""short and spiky"", ""dried and brown"", ""tiny and round""]",long and arching
+val0051,Is the sunflower tall?,"[""yes"", ""no""]",yes
+val0051,Is the sunflower facing a dark cave?,"[""yes"", ""no""]",no
+val0051,What plant is turning?,"[""a sunflower"", ""a fern"", ""a cactus"", ""wheat""]",a sunflower
+val0051,What is the sunflower turning toward?,"[""a bright window"", ""the ground"", ""a wall clock"", ""a pond""]",a bright window
+val0052,Are the lavender stems fresh?,"[""yes"", ""no""]",yes
+val0052,Are the stems placed in a clay pot of soil?,"[""yes"", ""no""]",no
+val0052,What plant is in the jar?,"[""lavender"", ""sunflower"", ""fern"", ""cactus""]",lavender
+val0052,What holds the stems?,"[""a clear glass jar"", ""a ceramic dish"", ""twine only"", ""a wooden crate""]",a clear glass jar
+val0053,Is the pine a bonsai?,"[""yes"", ""no""]",yes
+val0053,Is the pine growing in an open forest?,"[""yes"", ""no""]",no
+val0053,What kind of tree is shown?,"[""a pine"", ""an oak"", ""a palm"", ""bamboo""]",a pine
+val0053,What holds the bonsai?,"[""a shallow ceramic dish"", ""a glass jar"", ""a wooden crate"", ""bare ground""]",a shallow ceramic dish
+val0054,Is the cactus round?,"[""yes"", ""no""]",yes
+val0054,Are the blooms described as large yellow sunflowers?,"[""yes"", ""no""]",no
+val0054,What plant is shown?,"[""a cactus"", ""a fern"", ""lavender"", ""a monstera""]",a cactus
+val0054,What color are the blooms?,"[""pink"", ""blue"", ""white"", ""black""]",pink
+val0055,Are the wheat stalks golden?,"[""yes"", ""no""]",yes
+val0055,Are the stalks tied with a silk ribbon?,"[""yes"", ""no""]",no
+val0055,What plant is bundled?,"[""wheat"", ""lavender"", ""fern"", ""bamboo""]",wheat
+val0055,What ties the stalks?,"[""brown twine"", ""a leather strap"", ""a metal clip"", ""a glass jar""]",brown twine
+val0056,Is the monstera leaf large?,"[""yes"", ""no""]",yes
+val0056,Is the leaf described as a small round cactus pad?,"[""yes"", ""no""]",no
+val0056,What plant leaf is shown?,"[""monstera"", ""oak"", ""pine"", ""wheat""]",monstera
+val0056,What is notable about the leaf edges?,"[""deep splits"", ""smooth circles"", ""burned tips"", ""no edges""]",deep splits
+val0057,Is the soup tomato soup?,"[""yes"", ""no""]",yes
+val0057,Is the soup served in a wooden board?,"[""yes"", ""no""]",no
+val0057,What tops the soup?,"[""basil"", ""maple syrup"", ""powdered sugar"", ""thyme only""]",basil
+val0057,What holds the soup?,"[""a white bowl"", ""a glass jar"", ""a loaf of bread"", ""a plate""]",a white bowl
+val0058,Is the bread crusty?,"[""yes"", ""no""]",yes
+val0058,Is the bread described as a slice of lemon tart?,"[""yes"", ""no""]",no
+val0058,What kind of bread is shown?,"[""sourdough"", ""rye crackers"", ""cornbread muffins"", ""flatbread only""]",sourdough
+val0058,Where is the loaf placed?,"[""a wooden board"", ""a glass bowl"", ""a soup bowl"", ""a jar""]",a wooden board
+val0059,Is the tart lemon tart?,"[""yes"", ""no""]",yes
+val0059,Is the dessert described as pancakes?,"[""yes"", ""no""]",no
+val0059,What is dusted on the tart?,"[""powdered sugar"", ""basil"", ""thyme"", ""cocoa only""]",powdered sugar
+val0059,How much tart is shown?,"[""a slice"", ""a whole unsliced tart"", ""only crumbs"", ""a loaf""]",a slice
+val0060,Are the carrots roasted?,"[""yes"", ""no""]",yes
+val0060,Are the carrots described as raw and unglazed?,"[""yes"", ""no""]",no
+val0060,What color are the carrots?,"[""orange"", ""purple"", ""white"", ""black""]",orange
+val0060,What glazes the carrots?,"[""honey and thyme"", ""maple syrup only"", ""tomato soup"", ""cream""]",honey and thyme
+val0061,Is the pancake stack tall?,"[""yes"", ""no""]",yes
+val0061,Are the pancakes described as dry with no syrup?,"[""yes"", ""no""]",no
+val0061,What soaks the pancakes?,"[""maple syrup"", ""tomato soup"", ""honey thyme glaze"", ""powdered sugar only""]",maple syrup
+val0061,What food is stacked?,"[""pancakes"", ""bread slices"", ""carrots"", ""berries""]",pancakes
+val0062,Are the berries mixed?,"[""yes"", ""no""]",yes
+val0062,Are the berries served on a wooden board without a bowl?,"[""yes"", ""no""]",no
+val0062,What color are the berries?,"[""red"", ""blue only"", ""green"", ""black""]",red
+val0062,What is served with the berries?,"[""cream"", ""maple syrup"", ""basil"", ""thyme""]",cream
+val0063,Is the hammer a claw hammer?,"[""yes"", ""no""]",yes
+val0063,Is the handle described as new polished metal?,"[""yes"", ""no""]",no
+val0063,What tool is on the bench?,"[""a hammer"", ""shears"", ""a compass"", ""a ruler""]",a hammer
+val0063,What is the handle made of?,"[""wood"", ""rubber only"", ""glass"", ""leather""]",wood
+val0064,Are the shears garden pruning shears?,"[""yes"", ""no""]",yes
+val0064,Are the grips described as new red leather?,"[""yes"", ""no""]",no
+val0064,What color are the grips?,"[""green"", ""black"", ""gold"", ""white""]",green
+val0064,What covers the grips?,"[""worn rubber"", ""fresh paint"", ""cloth wrap"", ""bare steel only""]",worn rubber
+val0065,Is the compass made of brass?,"[""yes"", ""no""]",yes
+val0065,Is the compass resting on a closed book?,"[""yes"", ""no""]",no
+val0065,What tool is shown?,"[""a compass"", ""a hammer"", ""a wrench"", ""a paintbrush""]",a compass
+val0065,What is the compass resting on?,"[""an open paper map"", ""a workbench only"", ""a glass jar"", ""a lily pad""]",an open paper map
+val0066,Is the wrench made of steel?,"[""yes"", ""no""]",yes
+val0066,Is the wrench lying beside a wooden hammer?,"[""yes"", ""no""]",no
+val0066,What kind of wrench is shown?,"[""open-end"", ""pipe wrench only"", ""socket set"", ""pliers""]",open-end
+val0066,What is beside the wrench?,"[""a hex bolt"", ""a paintbrush"", ""a map"", ""a ruler""]",a hex bolt
+val0067,Is the paintbrush flat?,"[""yes"", ""no""]",yes
+val0067,Is the handle described as new plastic?,"[""yes"", ""no""]",no
+val0067,What tool is shown?,"[""a paintbrush"", ""a wrench"", ""shears"", ""a compass""]",a paintbrush
+val0067,How is the wooden handle described?,"[""worn"", ""brand new"", ""missing"", ""gold plated""]",worn
+val0068,Is the ruler a folding ruler?,"[""yes"", ""no""]",yes
+val0068,Is the ruler shown fully closed and straight?,"[""yes"", ""no""]",no
+val0068,What color is the ruler?,"[""yellow"", ""black"", ""red"", ""white""]",yellow
+val0068,What angle is the ruler opened into?,"[""a right angle"", ""a closed line"", ""a full circle"", ""a spiral""]",a right angle
+val0069,Is the bicycle red?,"[""yes"", ""no""]",yes
+val0069,Is the bicycle parked beside the ocean with no wall?,"[""yes"", ""no""]",no
+val0069,What vehicle is shown?,"[""a bicycle"", ""a tram"", ""a sailboat"", ""a locomotive""]",a bicycle
+val0069,What is the bicycle leaning against?,"[""a brick wall"", ""a tree"", ""a boat dock"", ""a fence post""]",a brick wall
+val0070,Is the rowboat wooden?,"[""yes"", ""no""]",yes
+val0070,Is the boat sailing on open water?,"[""yes"", ""no""]",no
+val0070,What vehicle is shown?,"[""a rowboat"", ""a bicycle"", ""a tram"", ""a locomotive""]",a rowboat
+val0070,Where is the rowboat?,"[""a sandy shore"", ""rusty rails"", ""a brick wall"", ""cobblestones""]",a sandy shore
+val0071,Is the tram yellow?,"[""yes"", ""no""]",yes
+val0071,Are the tracks described as dry desert rails?,"[""yes"", ""no""]",no
+val0071,What vehicle is waiting?,"[""a tram"", ""a sailboat"", ""a bicycle"", ""a rowboat""]",a tram
+val0071,What are the tracks set in?,"[""wet cobblestones"", ""sand"", ""snow"", ""grass""]",wet cobblestones
+val0072,Is the sailboat small?,"[""yes"", ""no""]",yes
+val0072,Is the sail described as a red square sail?,"[""yes"", ""no""]",no
+val0072,What shape is the sail?,"[""triangular"", ""square"", ""round"", ""missing""]",triangular
+val0072,What color is the sail?,"[""white"", ""black"", ""yellow"", ""green""]",white
+val0073,Is the bicycle a cargo bicycle?,"[""yes"", ""no""]",yes
+val0073,Is the bicycle carrying a metal toolbox instead of a crate?,"[""yes"", ""no""]",no
+val0073,What is the bicycle carrying?,"[""a wooden crate"", ""a sail"", ""passengers"", ""a rowboat""]",a wooden crate
+val0073,How is the crate described?,"[""slatted"", ""sealed metal"", ""glass"", ""cloth""]",slatted
+val0074,Is the locomotive a steam locomotive?,"[""yes"", ""no""]",yes
+val0074,Is the locomotive described as a yellow tram?,"[""yes"", ""no""]",no
+val0074,What color is the locomotive?,"[""black"", ""red"", ""white"", ""green""]",black
+val0074,What is the locomotive waiting on?,"[""rusty rails"", ""cobblestones"", ""a sandy shore"", ""a brick wall""]",rusty rails
+val0075,Is the writing desk made of oak?,"[""yes"", ""no""]",yes
+val0075,Does the desk have many drawers?,"[""yes"", ""no""]",no
+val0075,What furniture is shown?,"[""a writing desk"", ""a rocking chair"", ""a bookshelf"", ""a bench""]",a writing desk
+val0075,What is on the drawer?,"[""a brass handle"", ""a lock only"", ""no hardware"", ""a leather strap""]",a brass handle
+val0076,Is the armchair made of wicker?,"[""yes"", ""no""]",yes
+val0076,Is the cushion described as bright new red?,"[""yes"", ""no""]",no
+val0076,What furniture is shown?,"[""an armchair"", ""a table"", ""a desk"", ""a bookshelf""]",an armchair
+val0076,What color is the cushion?,"[""faded blue"", ""black"", ""white"", ""green""]",faded blue
+val0077,Is the dining table round?,"[""yes"", ""no""]",yes
+val0077,Is the table described as a square glass coffee table?,"[""yes"", ""no""]",no
+val0077,What wood is the table?,"[""walnut"", ""pine"", ""oak"", ""bamboo""]",walnut
+val0077,How are the legs described?,"[""gently curved"", ""straight metal"", ""missing"", ""blocky square""]",gently curved
+val0078,Is the bookshelf tall?,"[""yes"", ""no""]",yes
+val0078,Is the bookshelf described as empty?,"[""yes"", ""no""]",no
+val0078,What wood is the bookshelf?,"[""pine"", ""walnut"", ""oak"", ""metal""]",pine
+val0078,What fills the bookshelf?,"[""cloth-bound books"", ""plants"", ""dishes"", ""tools""]",cloth-bound books
+val0079,Is the chair a rocking chair?,"[""yes"", ""no""]",yes
+val0079,Is the chair placed in a dark closet?,"[""yes"", ""no""]",no
+val0079,What furniture is shown?,"[""a rocking chair"", ""a desk"", ""a bench"", ""a table""]",a rocking chair
+val0079,Where is the chair placed?,"[""beside a sunny window"", ""on a sandy shore"", ""in a marsh"", ""on rusty rails""]",beside a sunny window
+val0080,Is the bench low?,"[""yes"", ""no""]",yes
+val0080,Is the seat described as a thick leather cushion?,"[""yes"", ""no""]",no
+val0080,What wood is the bench?,"[""oak"", ""pine"", ""walnut"", ""metal""]",oak
+val0080,What is the seat made of?,"[""woven rush"", ""glass"", ""stone"", ""leather""]",woven rush

@@ -1,0 +1,81 @@
+id,description,category,split
+val0001,a misty granite canyon with a thin waterfall and wet moss,landscapes,val
+val0002,rolling wheat fields under a pale cloudy morning sky,landscapes,val
+val0003,a rocky shoreline with tide pools reflecting a gray sky,landscapes,val
+val0004,an alpine meadow dotted with yellow wildflowers after rain,landscapes,val
+val0005,a red sandstone arch standing against a clear evening sky,landscapes,val
+val0006,a dense bamboo grove with pale sunlight through the stalks,landscapes,val
+val0007,a frozen mountain lake ringed by dark snow-dusted pine trees,landscapes,val
+val0008,a lone desert mesa glowing orange at golden hour,landscapes,val
+val0009,a winding river cutting through hills of autumn trees,landscapes,val
+val0010,a quiet marsh with tall reeds and perfectly still water,landscapes,val
+val0011,a deep volcanic crater lake under heavy storm clouds,landscapes,val
+val0012,a narrow cliffside path above white crashing ocean waves,landscapes,val
+val0013,a moonlit orchard of bare trees on frosted ground,landscapes,val
+val0014,a moss-covered waterfall spilling into a shaded ravine,landscapes,val
+val0015,overlapping cyan circles fading across a cream background,abstract,val
+val0016,a lattice of thin gold lines drawn over deep navy,abstract,val
+val0017,swirling emerald ribbons wrapping around a black void,abstract,val
+val0018,stacked ochre cubes receding into a dusty haze,abstract,val
+val0019,jagged white lightning bolts on a charcoal field,abstract,val
+val0020,concentric rose-colored rings around a lime center,abstract,val
+val0021,scattered ivory dots forming a loose inward spiral,abstract,val
+val0022,interlocking teal hexagons tiled on a warm sand field,abstract,val
+val0023,a single saffron spiral painted on matte black,abstract,val
+val0024,translucent violet planes crossing at a sharp angle,abstract,val
+val0025,wavy coral bands drifting across a pale blue wash,abstract,val
+val0026,clustered amber diamonds outlined with thin black lines,abstract,val
+val0027,a tight checker of indigo and pearl-colored squares,abstract,val
+val0028,looping mint-green strokes layered over a rust wash,abstract,val
+val0029,a camel wool blazer with dark horn buttons,fashion,val
+val0030,wide-leg linen trousers dyed in pale sage green,fashion,val
+val0031,a quilted navy vest with a tall stand-up collar,fashion,val
+val0032,brown suede ankle boots with a low stacked heel,fashion,val
+val0033,a floral cotton sundress with short puff sleeves,fashion,val
+val0034,a charcoal turtleneck sweater with ribbed cuffs,fashion,val
+val0035,a pleated midi skirt in dusty rose fabric,fashion,val
+val0036,a natural canvas tote bag with leather handles,fashion,val
+val0037,a blue-and-white striped cotton shirt with rolled sleeves,fashion,val
+val0038,a cream merino cardigan with wooden toggle buttons,fashion,val
+val0039,a faded denim jacket closed with copper rivets,fashion,val
+val0040,a pale silk blouse tied with a bow at the neck,fashion,val
+val0041,a charcoal felt fedora with a narrow stitched brim,fashion,val
+val0042,a pair of cream leather loafers with tassel fronts,fashion,val
+val0043,a red fox curled asleep on a mossy fallen log,animals,val
+val0044,a barn owl perched quietly on a wooden fence post,animals,val
+val0045,a spotted green frog sitting on a round lily pad,animals,val
+val0046,a sea turtle gliding through clear turquoise water,animals,val
+val0047,a striped tabby cat curled on a sunny windowsill,animals,val
+val0048,a small hedgehog walking among fallen oak leaves,animals,val
+val0049,two white swans floating on a still dark pond,animals,val
+val0050,a potted fern with long arching green fronds,plants,val
+val0051,a tall sunflower turning toward a bright window,plants,val
+val0052,fresh lavender stems arranged in a clear glass jar,plants,val
+val0053,a miniature bonsai pine in a shallow ceramic dish,plants,val
+val0054,a round barrel cactus with small pink blooms,plants,val
+val0055,golden wheat stalks tied together with brown twine,plants,val
+val0056,a large monstera leaf showing deep split edges,plants,val
+val0057,a white bowl of tomato soup topped with basil,food,val
+val0058,a loaf of crusty sourdough bread on a wooden board,food,val
+val0059,a slice of lemon tart dusted with powdered sugar,food,val
+val0060,roasted orange carrots glazed with honey and thyme,food,val
+val0061,a tall stack of pancakes soaked in maple syrup,food,val
+val0062,mixed red berries and cream served in a glass bowl,food,val
+val0063,a claw hammer with a worn wooden handle on a bench,tools,val
+val0064,garden pruning shears with worn green rubber grips,tools,val
+val0065,a brass pocket compass resting on an open paper map,tools,val
+val0066,a steel open-end wrench lying beside a hex bolt,tools,val
+val0067,a flat paintbrush with a worn wooden handle,tools,val
+val0068,a yellow folding ruler opened into a right angle,tools,val
+val0069,a red city bicycle leaning against a brick wall,vehicles,val
+val0070,a wooden rowboat pulled onto a sandy shore,vehicles,val
+val0071,a yellow tram waiting on wet cobblestone tracks,vehicles,val
+val0072,a small wooden sailboat with a white triangular sail,vehicles,val
+val0073,a cargo bicycle carrying a slatted wooden crate,vehicles,val
+val0074,a black steam locomotive waiting on rusty rails,vehicles,val
+val0075,an oak writing desk with a single brass-handled drawer,furniture,val
+val0076,a woven wicker armchair with a faded blue cushion,furniture,val
+val0077,a round walnut dining table with gently curved legs,furniture,val
+val0078,a tall pine bookshelf filled with cloth-bound books,furniture,val
+val0079,a wooden rocking chair placed beside a sunny window,furniture,val
+val0080,a low oak bench fitted with a woven rush seat,furniture,val

@@ -1,0 +1,61 @@
+id,description,category,split
+train0001,a quiet harbor of small boats under a pink dawn sky,landscapes,train
+train0002,an old stone bridge crossing a narrow mountain stream,landscapes,train
+train0003,light rain falling on an empty cobbled village square,landscapes,train
+train0004,a wide field of lavender stretching toward low hills,landscapes,train
+train0005,green northern lights above a dark snowy ridge,landscapes,train
+train0006,a sandy dune with sparse beach grass bending in wind,landscapes,train
+train0007,a still tropical lagoon ringed by tall palm trees,landscapes,train
+train0008,pale mist rising from a forest lake at sunrise,landscapes,train
+train0009,a canyon river running between tall red rock walls,landscapes,train
+train0010,terraced rice paddies reflecting a pale morning sky,landscapes,train
+train0011,spiraling cobalt ribbons layered on a pale gray ground,abstract,train
+train0012,black triangles stacked into a tall uneven tower,abstract,train
+train0013,a burst of magenta dots circling a white disk,abstract,train
+train0014,overlapping olive rings fading softly at the edges,abstract,train
+train0015,a grid of silver dots warped into soft waves,abstract,train
+train0016,crimson arcs crossing a wide field of pale sand,abstract,train
+train0017,translucent green cubes floating in a straight row,abstract,train
+train0018,jagged orange shards radiating from a dark center,abstract,train
+train0019,a single black circle interrupted by short gold dashes,abstract,train
+train0020,layered cream paper shapes with roughly torn edges,abstract,train
+train0021,a navy raincoat closed with round brass snap buttons,fashion,train
+train0022,a knitted beanie made from forest green wool,fashion,train
+train0023,a natural linen apron with two deep front pockets,fashion,train
+train0024,a plaid wool scarf finished with short fringed ends,fashion,train
+train0025,a white oxford shirt with a crisp pointed collar,fashion,train
+train0026,a brown leather belt with a simple brass buckle,fashion,train
+train0027,a pair of dark hiking boots with bright red laces,fashion,train
+train0028,a cropped cardigan knitted in dusty blue yarn,fashion,train
+train0029,a small velvet evening clutch with a gold clasp,fashion,train
+train0030,a straw sun hat finished with a black ribbon band,fashion,train
+train0031,a gray heron standing still in shallow water,animals,train
+train0032,a sleepy raccoon curled inside a hollow log,animals,train
+train0033,a colorful macaw perched on a bare wooden branch,animals,train
+train0034,a brown rabbit nibbling clover in short grass,animals,train
+train0035,a spotted seal resting on a flat wet shoreline rock,animals,train
+train0036,a clay pot of basil filled with broad green leaves,plants,train
+train0037,white orchids blooming along a slender green stem,plants,train
+train0038,a cluster of red maple leaves on a thin branch,plants,train
+train0039,a hanging ivy plant trailing down from a shelf,plants,train
+train0040,a young oak sapling rooted in dark garden soil,plants,train
+train0041,a ceramic mug of cocoa with a cinnamon stick,food,train
+train0042,a wedge of cheddar cheese beside a bunch of grapes,food,train
+train0043,a bowl of oatmeal topped with sliced ripe banana,food,train
+train0044,grilled corn on the cob brushed with melted butter,food,train
+train0045,a chocolate brownie cut into neat small squares,food,train
+train0046,a claw hammer and loose nails on raw plywood,tools,train
+train0047,a spirit level resting flat on a timber beam,tools,train
+train0048,a pair of metal tweezers lying on a white cloth,tools,train
+train0049,a screwdriver with a translucent yellow handle,tools,train
+train0050,a spool of brown twine beside a pair of open scissors,tools,train
+train0051,a green canoe drifting slowly on a calm lake,vehicles,train
+train0052,a red fire engine parked beside a street hydrant,vehicles,train
+train0053,a yellow bus waiting on a quiet country road,vehicles,train
+train0054,a wooden farm wagon with iron-rimmed wheels,vehicles,train
+train0055,a silver scooter parked beside a city curb,vehicles,train
+train0056,a pine nightstand with an open lower shelf,furniture,train
+train0057,a brown leather sofa with two square cushions,furniture,train
+train0058,a glass-top coffee table standing on black legs,furniture,train
+train0059,a tall wooden wardrobe with two paneled doors,furniture,train
+train0060,a metal folding chair leaning against a wall,furniture,train

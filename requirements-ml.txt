@@ -1,0 +1,9 @@
+-r requirements.txt
+torch>=2.2
+diffusers>=0.30
+transformers>=4.44
+accelerate>=0.33
+safetensors>=0.4
+huggingface_hub>=0.24
+sentencepiece>=0.2
+protobuf>=4.25

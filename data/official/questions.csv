@@ -1,0 +1,61 @@
+id,question,choices,answer
+02d892,What is the main setting of the image?,"[""beach"", ""desert"", ""forest"", ""mountain""]",forest
+02d892,Is there anything purple in the image?,"[""no"", ""yes""]",yes
+02d892,What time of day is suggested in the image?,"[""dawn"", ""dusk"", ""midday"", ""midnight""]",dusk
+02d892,What color is prominently featured in the image?,"[""green"", ""orange"", ""purple"", ""white""]",purple
+0dcd2e,What color is the coat?,"[""blue"", ""brown"", ""gray"", ""red""]",gray
+0dcd2e,What part of the coat has faux fur?,"[""collar"", ""hem"", ""pockets"", ""sleeves""]",collar
+0dcd2e,Is the coat purple?,"[""no"", ""yes""]",no
+0dcd2e,What material is the coat made of?,"[""cotton"", ""leather"", ""silk"", ""wool""]",wool
+1e9ac1,Is there an ocean visible in the image?,"[""no"", ""yes""]",yes
+1e9ac1,What is the spatial relationship between the lighthouse and the ocean?,"[""inside"", ""next to"", ""overlooking"", ""under""]",overlooking
+1e9ac1,Is there a desert in the image?,"[""no"", ""yes""]",no
+1e9ac1,Is the lighthouse located under the ocean?,"[""no"", ""yes""]",no
+2b25db,Are the pants yellow?,"[""no"", ""yes""]",no
+2b25db,Do the pants have patch pockets?,"[""no"", ""yes""]",yes
+2b25db,Are the pants burgundy?,"[""no"", ""yes""]",yes
+2b25db,What item of clothing is depicted?,"[""dress"", ""pants"", ""shirt"", ""skirt""]",pants
+4e6a54,What material is the item?,"[""corduroy"", ""denim"", ""leather"", ""silk""]",corduroy
+4e6a54,Is a hat depicted?,"[""no"", ""yes""]",no
+4e6a54,Is the item made of corduroy?,"[""no"", ""yes""]",yes
+4e6a54,What type of clothing is shown?,"[""a dress"", ""a skirt"", ""a suit"", ""overalls""]",overalls
+4f1b00,Is there any purple item present in the image?,"[""no"", ""yes""]",yes
+4f1b00,Is a scarf depicted?,"[""no"", ""yes""]",yes
+4f1b00,What kind of trim does the scarf have?,"[""beaded"", ""fringe"", ""lace"", ""tassel""]",tassel
+4f1b00,What color is the scarf?,"[""green"", ""orange"", ""purple"", ""white""]",purple
+61b500,Is the lagoon depicted as green?,"[""no"", ""yes""]",yes
+61b500,Is there a lagoon present in the image?,"[""no"", ""yes""]",yes
+61b500,What is above the lagoon?,"[""ceiling"", ""roof"", ""sky"", ""trees""]",sky
+61b500,What body of water is depicted in the image?,"[""lagoon"", ""mountain"", ""ocean"", ""river""]",lagoon
+65cc74,Is the grid's arrangement chaotic?,"[""no"", ""yes""]",yes
+65cc74,Are the shapes primarily ovals?,"[""no"", ""yes""]",no
+65cc74,Is there a single large circle present?,"[""no"", ""yes""]",no
+65cc74,Are the primary shapes rectangles?,"[""no"", ""yes""]",yes
+7c4414,Is the cone made of a bronze-like material?,"[""no"", ""yes""]",yes
+7c4414,Are the purple objects pyramid-shaped?,"[""no"", ""yes""]",yes
+7c4414,What object is at the center of the spiral?,"[""cone"", ""cube"", ""pyramid"", ""sphere""]",cone
+7c4414,What objects are spiraling around the cone?,"[""cubes"", ""cylinders"", ""pyramids"", ""spheres""]",pyramids
+996c3a,Is the color silver present in the image?,"[""no"", ""yes""]",yes
+996c3a,Which word describes the silver sheet's ability to let light through?,"[""opaque"", ""reflective"", ""solid"", ""translucent""]",translucent
+996c3a,Are the trapezoids layered on something?,"[""no"", ""yes""]",yes
+996c3a,What shape are the magenta objects?,"[""circles"", ""stars"", ""trapezoids"", ""triangles""]",trapezoids
+9b71cc,What covers the plain?,"[""grass"", ""sand"", ""snow"", ""water""]",snow
+9b71cc,What is the main geographical feature depicted?,"[""forest"", ""mountain"", ""ocean"", ""plain""]",plain
+9b71cc,Is the plain covered in lava?,"[""no"", ""yes""]",no
+9b71cc,Is the plain snowy?,"[""no"", ""yes""]",yes
+a395a3,What is the other color in the checkered pattern besides black?,"[""orange"", ""pink"", ""white"", ""yellow""]",white
+a395a3,Is the item of clothing a pair of pants?,"[""no"", ""yes""]",yes
+a395a3,Is brown part of the pattern?,"[""no"", ""yes""]",no
+a395a3,What is one of the colors of the checkered pattern?,"[""black"", ""blue"", ""green"", ""red""]",black
+ad4c5c,Is the image depicting a nighttime scene?,"[""no"", ""yes""]",yes
+ad4c5c,Is the image depicting a daytime scene?,"[""no"", ""yes""]",no
+ad4c5c,What covers the peaks?,"[""forest"", ""grass"", ""sand"", ""snow""]",snow
+ad4c5c,Are stars visible in the sky?,"[""no"", ""yes""]",yes
+local13,What color are the triangles?,"[""azure"", ""green"", ""khaki"", ""red""]",khaki
+local13,What shape do the azure elements resemble?,"[""crescents"", ""rectangles"", ""squares"", ""triangles""]",crescents
+local13,Are khaki triangles present?,"[""no"", ""yes""]",yes
+local13,Are the shapes photographic?,"[""no"", ""yes""]",no
+local14,What color is the dodecahedron?,"[""blue"", ""green"", ""maroon"", ""red""]",maroon
+local14,What color are the threads?,"[""black"", ""pink"", ""teal"", ""yellow""]",teal
+local14,Is a dodecahedron depicted?,"[""no"", ""yes""]",yes
+local14,Are the threads interwoven with the solid?,"[""no"", ""yes""]",yes

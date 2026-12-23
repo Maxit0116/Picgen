@@ -1,0 +1,7 @@
+numpy>=1.26
+pillow>=10.0
+lxml>=5.0
+defusedxml>=0.7
+cairosvg>=2.7
+opencv-python-headless>=4.8
+pytest>=8.0
