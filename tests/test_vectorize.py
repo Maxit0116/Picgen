@@ -31,15 +31,33 @@ def test_output_has_no_text_or_image_elements():
     SVGConstraints().validate_svg(svg)
 
 
-def test_noisy_complex_image_stays_under_byte_budget():
+def _noisy_complex_image() -> np.ndarray:
     rng = np.random.default_rng(7)
-    noisy = rng.integers(0, 256, size=(512, 512, 3), dtype=np.uint8)
-    svg = image_to_svg(noisy)
+    return rng.integers(0, 256, size=(512, 512, 3), dtype=np.uint8)
+
+
+def test_noisy_complex_image_stays_under_byte_budget():
+    svg = image_to_svg(_noisy_complex_image())
     encoded = svg.encode("utf-8")
     assert len(encoded) <= 10000
     SVGConstraints().validate_svg(svg)
     assert "<text" not in svg.lower()
     assert "<image" not in svg.lower()
+
+
+def test_image_to_svg_is_byte_identical_across_runs():
+    noisy = _noisy_complex_image()
+    first = image_to_svg(noisy)
+    second = image_to_svg(noisy)
+    assert first == second
+    assert first.encode("utf-8") == second.encode("utf-8")
+    encoded = first.encode("utf-8")
+    assert len(encoded) <= 10000
+    SVGConstraints().validate_svg(first)
+    SVGConstraints().validate_svg(second)
+    lowered = first.lower()
+    assert "<text" not in lowered
+    assert "<image" not in lowered
 
 
 def test_background_rect_exists():
