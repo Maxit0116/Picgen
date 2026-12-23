@@ -26,6 +26,12 @@ jobs:
             libcairo2 \
             fonts-dejavu-core \
             fonts-liberation
+          # Existing OCR tests look up the macOS Arial path; expose the
+          # metric-compatible Liberation Sans face on Ubuntu runners.
+          sudo mkdir -p /System/Library/Fonts/Supplemental
+          sudo ln -sfn \
+            /usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf \
+            /System/Library/Fonts/Supplemental/Arial.ttf
 
       - name: Install project dependencies
         run: |
