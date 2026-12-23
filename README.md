@@ -8,11 +8,12 @@
 
 - [产品需求文档 PRD](docs/PRD.md)
 - [开发计划 DevPlan](docs/DEVPLAN.md)
+- [Kaggle 运行手册](docs/KAGGLE_RUNBOOK.md)
 - [官方 starter 对照笔记](docs/notes-starters.md)
 
 ## 当前进度
 
-Phase 0–2、5 已基本完成：工程骨架、SVG 约束与渲染、`Model.predict()` / CLI、栅格转 SVG。Phase 3、4、6、7、8 推进中：本地评估、扩散出图、候选筛选、自建验证集、Kaggle 离线提交仍在收口。`backend=auto` 在本地已有扩散权重且安装了 torch / diffusers 时走出图；否则回退到模板后端，保证接口可离线运行。
+`dev` 上本地闭环已可运行：工程骨架、SVG 约束与渲染、`Model.predict()` / CLI、本地评估、扩散出图、栅格转 SVG、候选筛选、自建验证集、模拟提交与消融矩阵。`backend=auto` 在本地已有扩散权重且安装了 torch / diffusers 时走出图；否则回退到模板后端。PaliGemma 2 10B 真实 VQA 全量对照，以及 Kaggle Internet OFF 的正式提交，仍需按 [Kaggle 运行手册](docs/KAGGLE_RUNBOOK.md) 在 GPU 上完成。
 
 ## 环境
 
@@ -67,6 +68,23 @@ python scripts/eval.py \
   --output outputs/eval
 ```
 
+对照默认 SVG 与某个后端：
+
+```bash
+python scripts/baseline_report.py --backend template --datasets official,val --output outputs/eval/baseline_report.md
+```
+
+Phase 9 / 11 多配置消融（失败实验会保留错误原因）：
+
+```bash
+python scripts/ablation_report.py \
+  --configs default \
+  --datasets official,val \
+  --output outputs/eval/ablation_report.md
+```
+
+`--configs` 可以是预设组 `default` / `phase9` / `phase11` / `full`，也可以是逗号分隔的预设名、JSON 列表或 JSON 文件。脚本同时写出 `ablation_report.md` 与 `ablation_report.json`。`--preprocess`、`--limit`、`--weights-dir`、`--datasets official,val` 与 `--output` 的含义与评估脚本一致。
+
 `--weights-dir` 一旦传入，评估和推理只在该目录及其标准子目录中查找权重，不会再回退到仓库默认的 `weights/`。未传 `--weights-dir` 时，仍按 `PICGEN_WEIGHTS`（或 `PICGEN_WEIGHTS_DIR`）以及默认 `weights/` 查找。
 
 16 GiB 机器若已下载 CLIP 与扩散权重、但不想加载约 18GB 的 PaliGemma 2 10B，可设置：
@@ -86,6 +104,8 @@ python scripts/mock_submit.py --backend template --candidates 2
 脚本会优先探测并调用环境中的 `kaggle_evaluation.test(Model)`；若辅助包不存在，则按官方接口做本地模拟：无参构造 `Model()`、对每条描述调用 `predict()`、校验 SVG，并写出 `submission.csv`（`id,svg`）与汇总。
 
 ## Kaggle 离线提交
+
+完整步骤见 [docs/KAGGLE_RUNBOOK.md](docs/KAGGLE_RUNBOOK.md)，包括离线 Dataset 打包、T4×2 / P100 真实权重评估、Internet OFF 提交，以及 16 GiB Mac 流程。
 
 提交 Notebook 见 `notebooks/submission.ipynb`。评分时关闭互联网，并挂载：
 
