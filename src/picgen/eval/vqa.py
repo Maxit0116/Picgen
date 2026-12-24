@@ -391,13 +391,35 @@ def _inference_context(torch_module: Any):
     return torch_module.no_grad()
 
 
+def _drop_training_labels(inputs: Any) -> Any:
+    """Strip training labels so a VQA forward pass does not compute loss.
+
+    Transformers 5 PaliGemmaProcessor always returns ``token_type_ids`` and, for
+    backward compatibility, also returns ``labels``. Passing those labels with
+    ``logits_to_keep=1`` makes causal LM loss compare a one-token logit batch
+    against the full sequence length.
+    """
+    if not hasattr(inputs, "items") or "labels" not in inputs:
+        return inputs
+    cleaned = {key: value for key, value in inputs.items() if key != "labels"}
+    input_type = type(inputs)
+    type_name = getattr(input_type, "__name__", "")
+    if type_name in {"BatchEncoding", "BatchFeature"}:
+        try:
+            return input_type(cleaned)
+        except Exception:
+            return cleaned
+    return cleaned
+
+
 def _forward_last_token_logits(model: Any, inputs: Any) -> Any:
     """Run a VQA forward pass that only materializes last-token logits when supported."""
+    forward_inputs = _drop_training_labels(inputs)
     try:
-        return model(**inputs, logits_to_keep=1)
+        return model(**forward_inputs, logits_to_keep=1)
     except TypeError:
         LOGGER.debug("PaliGemma forward does not accept logits_to_keep; using full-sequence logits")
-        return model(**inputs)
+        return model(**forward_inputs)
 
 
 def _last_token_logits(logits: Any) -> Any:

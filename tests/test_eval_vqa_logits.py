@@ -62,22 +62,44 @@ class _FakeTorch:
 
 
 class _FakeProcessor:
-    def __init__(self):
+    def __init__(self, *, include_labels: bool = False, sequence_length: int = 4):
+        self.include_labels = include_labels
+        self.sequence_length = sequence_length
         self.tokenizer = SimpleNamespace(encode=lambda letter, add_special_tokens=False: [7])
 
     def __call__(self, images=None, text=None, return_tensors=None):
-        return {
-            "input_ids": SimpleNamespace(shape=(1, 4)),
+        payload = {
+            "input_ids": SimpleNamespace(shape=(1, self.sequence_length)),
             "pixel_values": SimpleNamespace(),
         }
+        if self.include_labels:
+            # Transformers 5 always returns token_type_ids and BC labels, even
+            # when no suffix is passed. Inference labels are prefix-masked -100s.
+            payload["token_type_ids"] = SimpleNamespace(shape=(1, self.sequence_length))
+            payload["labels"] = SimpleNamespace(shape=(1, self.sequence_length))
+        return payload
 
 
-def _bundle(model: _RecordingModel) -> dict:
+class _LossPathModel(_RecordingModel):
+    """Mimic PaliGemmaForConditionalGeneration: labels + sliced logits compute loss."""
+
+    def __call__(self, **inputs):
+        labels = inputs.get("labels")
+        logits_to_keep = inputs.get("logits_to_keep")
+        if labels is not None and logits_to_keep == 1:
+            target_batch = int(getattr(labels, "shape", (1, 1058))[-1])
+            raise ValueError(
+                f"Expected input batch_size (1) to match target batch_size ({target_batch})."
+            )
+        return super().__call__(**inputs)
+
+
+def _bundle(model: _RecordingModel, processor: _FakeProcessor | None = None) -> dict:
     torch_module = _FakeTorch()
     torch_module.model = model
     return {
         "torch": torch_module,
-        "processor": _FakeProcessor(),
+        "processor": processor or _FakeProcessor(),
         "model": model,
         "dtype": None,
     }
@@ -113,3 +135,48 @@ def test_paligemma_vqa_falls_back_when_logits_to_keep_is_unsupported(monkeypatch
     assert len(model.calls) == 2
     assert model.calls[0]["logits_to_keep"] == 1
     assert "logits_to_keep" not in model.calls[1]
+
+
+def test_paligemma_vqa_drops_processor_labels_before_last_token_forward(monkeypatch):
+    """Transformers 5 inference inputs include labels; those must not enter the loss path."""
+    model = _LossPathModel()
+    processor = _FakeProcessor(include_labels=True, sequence_length=1058)
+    monkeypatch.setattr(
+        "picgen.eval.vqa._load_paligemma",
+        lambda weights_dir=None: _bundle(model, processor),
+    )
+    monkeypatch.setattr("picgen.eval.vqa.prepare_model_inputs", lambda inputs, model, torch, dtype=None: inputs)
+
+    score = paligemma_question_score(
+        Image.new("RGB", (16, 16), "white"),
+        {"question": "Is the canvas white?", "choices": ["yes", "no"], "answer": "yes"},
+    )
+
+    assert score == 0.91
+    assert model.calls
+    assert model.calls[0]["logits_to_keep"] == 1
+    assert "labels" not in model.calls[0]
+    assert "token_type_ids" in model.calls[0]
+    assert model.inference_entered == 1
+
+
+def test_paligemma_vqa_drops_labels_when_full_sequence_logits_are_required(monkeypatch):
+    model = _LossPathModel(reject_logits_to_keep=True)
+    processor = _FakeProcessor(include_labels=True, sequence_length=1049)
+    monkeypatch.setattr(
+        "picgen.eval.vqa._load_paligemma",
+        lambda weights_dir=None: _bundle(model, processor),
+    )
+    monkeypatch.setattr("picgen.eval.vqa.prepare_model_inputs", lambda inputs, model, torch, dtype=None: inputs)
+
+    score = paligemma_question_score(
+        Image.new("RGB", (16, 16), "white"),
+        {"question": "Is the canvas white?", "choices": ["yes", "no"], "answer": "yes"},
+    )
+
+    assert score == 0.91
+    assert len(model.calls) == 2
+    assert model.calls[0]["logits_to_keep"] == 1
+    assert "labels" not in model.calls[0]
+    assert "logits_to_keep" not in model.calls[1]
+    assert "labels" not in model.calls[1]
