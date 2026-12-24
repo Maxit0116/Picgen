@@ -166,6 +166,32 @@ def test_release_between_backends_is_safe_without_cuda(monkeypatch):
     assert calls["gc"] >= 1
 
 
+def test_sd_turbo_baseline_cli_recipe_keeps_later_optional_flags_off():
+    recipe = run_kaggle_eval.SD_TURBO_BASELINE
+    assert recipe["name"] == "sd-turbo-baseline"
+    assert recipe["system"] == "sd-turbo"
+    assert recipe["candidates"] == 2
+    assert recipe["vectorizer"] == "opencv"
+    assert recipe["ocr_guard"] is False
+    assert recipe["metric_opt"] is False
+    assert recipe["metric_opt_raster_enhance"] is False
+    assert recipe["preprocess_aware_rerank"] is False
+    assert recipe["dual_vectorizer"] is False
+    assert recipe["hybrid_llm_svg"] is False
+
+    args = run_kaggle_eval.parse_args(list(run_kaggle_eval.SD_TURBO_BASELINE_FLAGS))
+    assert args.systems == "sd-turbo"
+    assert args.candidates == 2
+    assert args.vectorizer == "opencv"
+    assert args.ocr_guard is False
+    assert args.metric_opt is False
+    assert args.metric_opt_raster_enhance is False
+    assert args.preprocess_aware_rerank is False
+    assert args.dual_vectorizer is False
+    assert args.hybrid_llm_svg is False
+    assert run_kaggle_eval.SD_TURBO_BASELINE_CLI_GAPS
+
+
 def test_resolve_weights_dir_searches_tmp_weights():
     source = Path(run_kaggle_eval.__file__).read_text(encoding="utf-8")
     assert '"/tmp/weights"' in source

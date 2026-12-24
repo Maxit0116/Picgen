@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 from pathlib import Path
 
@@ -55,6 +56,60 @@ def test_kaggle_full_eval_notebook_bootstraps_tmp_weights_and_retries():
     assert "models/google/paligemma-2/transformers/" in helper
     assert "aborting before generation" in helper
     assert "Directories under" in helper
+
+
+def _phase_a_configs() -> list[dict]:
+    payload = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
+    for cell in payload["cells"]:
+        if cell.get("cell_type") != "code":
+            continue
+        source = cell.get("source") or ""
+        text = "".join(source) if isinstance(source, list) else str(source)
+        if "PHASE_A_CONFIGS" not in text:
+            continue
+        tree = ast.parse(text)
+        for node in tree.body:
+            if not isinstance(node, ast.Assign):
+                continue
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "PHASE_A_CONFIGS":
+                    configs = ast.literal_eval(node.value)
+                    assert isinstance(configs, list)
+                    return configs
+    raise AssertionError("PHASE_A_CONFIGS was not found in the eval notebook")
+
+
+def test_kaggle_full_eval_notebook_includes_round0_sd_turbo_baseline():
+    configs = _phase_a_configs()
+    names = [cfg["name"] for cfg in configs]
+    assert names[0] == "sd-turbo-baseline"
+    assert names[1:] == ["sd-turbo-opt", "sd-turbo-clean", "sdxl-turbo-opt", "ssd-1b-opt"]
+
+    baseline = configs[0]
+    assert baseline["system"] == "sd-turbo"
+    assert baseline["candidates"] == 2
+    flags = list(baseline["flags"])
+    assert "--vectorizer" in flags
+    assert flags[flags.index("--vectorizer") + 1] == "opencv"
+    assert "--no-preprocess-aware-rerank" in flags
+
+    later_optional_flags = {
+        "--ocr-guard",
+        "--metric-opt",
+        "--metric-opt-raster-enhance",
+        "--preprocess-aware-rerank",
+        "--dual-vectorizer",
+        "--hybrid-llm-svg",
+    }
+    assert later_optional_flags.isdisjoint(flags)
+
+    text = _notebook_text()
+    assert "sd-turbo-baseline" in text
+    assert "Round 0 control" in text
+    assert "--require-real-scores" in text
+    assert 'WEIGHTS_DIR = Path("/tmp/weights")' in text
+    assert "ensure_kaggle_paligemma" in text
+    assert "competition submission: disabled" in text
 
 
 def test_kaggle_full_eval_notebook_records_failed_configs_and_skips_submission():
