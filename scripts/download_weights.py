@@ -114,6 +114,54 @@ _OPTIONAL_WEIGHT_FILES = frozenset(_FP16_FALLBACKS)
 
 USER_AGENT = "picgen-weight-downloader/0.1"
 
+# Integrity thresholds for runtime Kaggle downloads. Truncated files below
+# these sizes (or not matching a known Hub size) must be deleted and retried.
+UNET_MIN_BYTES = 100 * 1024 * 1024
+VAE_MIN_BYTES = 50 * 1024 * 1024
+COMPONENT_WEIGHT_NAMES = {
+    "text_encoder": ("model.fp16.safetensors", "model.safetensors"),
+    "text_encoder_2": ("model.fp16.safetensors", "model.safetensors"),
+    "unet": (
+        "diffusion_pytorch_model.fp16.safetensors",
+        "diffusion_pytorch_model.safetensors",
+    ),
+    "vae": (
+        "diffusion_pytorch_model.fp16.safetensors",
+        "diffusion_pytorch_model.safetensors",
+    ),
+}
+
+# Exact Hub sizes for the inference snapshots downloaded by this helper.
+# SSD-1B unet fp16 is 2,662,790,608 bytes (~2.66 GB); a 2.12 GB file is truncated.
+EXPECTED_COMPONENT_SIZES: dict[str, dict[str, int]] = {
+    "sd-turbo": {
+        "text_encoder/model.fp16.safetensors": 680820392,
+        "unet/diffusion_pytorch_model.fp16.safetensors": 1731904736,
+        "unet/diffusion_pytorch_model.safetensors": 3463726504,
+        "vae/diffusion_pytorch_model.fp16.safetensors": 167335342,
+        "vae/diffusion_pytorch_model.safetensors": 334643268,
+    },
+    "sdxl-turbo": {
+        "text_encoder/model.fp16.safetensors": 246144152,
+        "text_encoder_2/model.fp16.safetensors": 1389382176,
+        "unet/diffusion_pytorch_model.fp16.safetensors": 5135149760,
+        "unet/diffusion_pytorch_model.safetensors": 10270077736,
+        "vae/diffusion_pytorch_model.fp16.safetensors": 167335342,
+        "vae/diffusion_pytorch_model.safetensors": 334643268,
+    },
+    "ssd-1b": {
+        "text_encoder/model.fp16.safetensors": 246144864,
+        "text_encoder_2/model.fp16.safetensors": 1389382880,
+        "unet/diffusion_pytorch_model.fp16.safetensors": 2662790608,
+        "unet/diffusion_pytorch_model.safetensors": 5325459760,
+        "vae/diffusion_pytorch_model.fp16.safetensors": 167335342,
+        "vae/diffusion_pytorch_model.safetensors": 334643268,
+    },
+}
+EXPECTED_COMPONENT_SIZES["SSD-1B"] = EXPECTED_COMPONENT_SIZES["ssd-1b"]
+EXPECTED_COMPONENT_SIZES["sdxl_turbo"] = EXPECTED_COMPONENT_SIZES["sdxl-turbo"]
+EXPECTED_COMPONENT_SIZES["sd_turbo"] = EXPECTED_COMPONENT_SIZES["sd-turbo"]
+
 # Canonical names must match src/picgen/eval/{aesthetic,ocr,vqa}.py lookups.
 EVAL_MODELS = {
     "clip-vit-large-patch14": {
@@ -224,6 +272,19 @@ def parse_args() -> argparse.Namespace:
         "--weights-root",
         default=None,
         help="Root directory for evaluation weights (default: <repo>/weights)",
+    )
+    parser.add_argument(
+        "--verify-only",
+        action="store_true",
+        help=(
+            "Skip downloads and verify local diffusion / eval snapshots. "
+            "Exit non-zero if any required component is missing or truncated."
+        ),
+    )
+    parser.add_argument(
+        "--purge-truncated",
+        action="store_true",
+        help="Delete truncated or undersized weight files before verifying or retrying",
     )
     return parser.parse_args()
 
@@ -443,6 +504,175 @@ def _snapshot_ready(destination: Path, model: str | None = None) -> bool:
     return True
 
 
+def canonical_diffusion_key(model: str | None, destination: Path | None = None) -> str | None:
+    raw = str(model or "").strip()
+    if raw in MODELS:
+        return raw
+    lowered = raw.lower().replace("_", "-")
+    aliases = {
+        "sd-turbo": "sd-turbo",
+        "sdxl-turbo": "sdxl-turbo",
+        "ssd-1b": "ssd-1b",
+        "ssd1b": "ssd-1b",
+    }
+    if lowered in aliases:
+        return aliases[lowered]
+    if destination is not None:
+        folder = destination.name.lower().replace("_", "-")
+        if folder in aliases:
+            return aliases[folder]
+        if folder == "ssd-1b":
+            return "ssd-1b"
+    return raw or None
+
+
+def expected_sizes_for_model(model: str | None, destination: Path | None = None) -> dict[str, int]:
+    key = canonical_diffusion_key(model, destination)
+    if not key:
+        return {}
+    return dict(EXPECTED_COMPONENT_SIZES.get(key) or EXPECTED_COMPONENT_SIZES.get(str(key).lower()) or {})
+
+
+def _component_weight_path(destination: Path, component: str) -> Path | None:
+    folder = destination / component
+    if not folder.is_dir():
+        return None
+    for name in COMPONENT_WEIGHT_NAMES.get(component, ()):
+        candidate = folder / name
+        if candidate.is_file():
+            return candidate
+    safetensors = sorted(path for path in folder.glob("*.safetensors") if path.is_file())
+    return safetensors[0] if safetensors else None
+
+
+def _size_problem(path: Path, minimum: int, expected: int | None) -> str | None:
+    size = path.stat().st_size
+    if size <= minimum:
+        return f"{path}: {size} bytes is not greater than {minimum}"
+    if expected is not None and size != expected:
+        return f"{path}: {size} bytes, expected {expected}"
+    return None
+
+
+def verify_diffusion_snapshot(destination: Path, model: str | None = None) -> list[str]:
+    """Return integrity problems for a local diffusers snapshot.
+
+    An empty list means the folder has model_index.json, scheduler config,
+    text_encoder/, a sufficiently large unet safetensors file, vae/config.json
+    plus a sufficiently large vae safetensors file, and text_encoder_2/ for
+    SDXL-family models.
+    """
+    destination = Path(destination)
+    problems: list[str] = []
+    if not destination.is_dir():
+        return [f"missing model directory: {destination}"]
+
+    if not (destination / "model_index.json").is_file():
+        problems.append("missing model_index.json")
+    if not (destination / "scheduler" / "scheduler_config.json").is_file():
+        problems.append("missing scheduler/scheduler_config.json")
+    if not (destination / "text_encoder").is_dir():
+        problems.append("missing text_encoder/")
+    elif not any((destination / "text_encoder").iterdir()):
+        problems.append("empty text_encoder/")
+
+    expected = expected_sizes_for_model(model, destination)
+    unet_dir = destination / "unet"
+    if not unet_dir.is_dir():
+        problems.append("missing unet/")
+    else:
+        weight = _component_weight_path(destination, "unet")
+        if weight is None:
+            problems.append("missing unet/*.safetensors")
+        else:
+            relative = f"unet/{weight.name}"
+            problem = _size_problem(weight, UNET_MIN_BYTES, expected.get(relative))
+            if problem:
+                problems.append(problem)
+
+    vae_dir = destination / "vae"
+    if not vae_dir.is_dir():
+        problems.append("missing vae/")
+    else:
+        if not (vae_dir / "config.json").is_file():
+            problems.append("missing vae/config.json")
+        weight = _component_weight_path(destination, "vae")
+        if weight is None:
+            problems.append("missing vae/*.safetensors")
+        else:
+            relative = f"vae/{weight.name}"
+            problem = _size_problem(weight, VAE_MIN_BYTES, expected.get(relative))
+            if problem:
+                problems.append(problem)
+
+    sdxl = is_sdxl_family(canonical_diffusion_key(model, destination)) or _looks_like_sdxl_snapshot(destination)
+    if sdxl:
+        encoder_2 = destination / "text_encoder_2"
+        if not encoder_2.is_dir():
+            problems.append("missing text_encoder_2/")
+        else:
+            if not (encoder_2 / "config.json").is_file():
+                problems.append("missing text_encoder_2/config.json")
+            weight = _component_weight_path(destination, "text_encoder_2")
+            if weight is None:
+                problems.append("missing text_encoder_2/*.safetensors")
+            else:
+                relative = f"text_encoder_2/{weight.name}"
+                expected_size = expected.get(relative)
+                if expected_size is not None and weight.stat().st_size != expected_size:
+                    problems.append(
+                        f"{weight}: {weight.stat().st_size} bytes, expected {expected_size}"
+                    )
+                elif weight.stat().st_size <= 0:
+                    problems.append(f"{weight}: empty text_encoder_2 weights")
+    return problems
+
+
+def purge_truncated_weight_files(destination: Path, model: str | None = None) -> list[Path]:
+    """Delete truncated, undersized, or incomplete partial weight files."""
+    destination = Path(destination)
+    removed: list[Path] = []
+    if not destination.exists():
+        return removed
+
+    expected = expected_sizes_for_model(model, destination)
+    minima = {
+        "unet": UNET_MIN_BYTES,
+        "vae": VAE_MIN_BYTES,
+        "text_encoder": 1,
+        "text_encoder_2": 1,
+    }
+    for component, minimum in minima.items():
+        folder = destination / component
+        if not folder.is_dir():
+            continue
+        for path in folder.glob("*.safetensors"):
+            if not path.is_file():
+                continue
+            relative = f"{component}/{path.name}"
+            size = path.stat().st_size
+            expected_size = expected.get(relative)
+            truncated = size <= minimum or (expected_size is not None and size != expected_size)
+            if truncated:
+                path.unlink()
+                removed.append(path)
+                print(f"deleted truncated {path} ({size} bytes)")
+
+    for partial in destination.rglob("*"):
+        if not partial.is_file():
+            continue
+        name = partial.name.lower()
+        if name.endswith((".incomplete", ".tmp", ".partial")):
+            partial.unlink()
+            removed.append(partial)
+            print(f"deleted partial {partial}")
+    return removed
+
+
+def diffusion_snapshot_ok(destination: Path, model: str | None = None) -> bool:
+    return not verify_diffusion_snapshot(destination, model=model)
+
+
 def _wanted_eval_models(args: argparse.Namespace) -> list[str]:
     names: list[str] = []
     if args.eval:
@@ -638,12 +868,60 @@ def download_eval_model(
     raise SystemExit(f"Download failed for {name}:\n" + "\n".join(errors) + hint)
 
 
+def resolve_diffusion_destination(args: argparse.Namespace, repo_root: Path) -> Path:
+    spec = MODELS[args.model]
+    if args.output:
+        destination = Path(args.output)
+    elif args.weights_root:
+        destination = Path(args.weights_root) / spec["dirname"]
+    else:
+        destination = repo_root / "weights" / spec["dirname"]
+    return destination.expanduser().resolve()
+
+
+def verify_requested_assets(args: argparse.Namespace, repo_root: Path) -> list[str]:
+    problems: list[str] = []
+    eval_names = _wanted_eval_models(args)
+    check_diffusion = args.model is not None or not eval_names
+    if check_diffusion:
+        model = args.model or "sd-turbo"
+        args.model = model
+        destination = resolve_diffusion_destination(args, repo_root)
+        if args.purge_truncated or args.verify_only:
+            purge_truncated_weight_files(destination, model=model)
+        found = verify_diffusion_snapshot(destination, model=model)
+        if found:
+            problems.extend(f"{model}: {item}" for item in found)
+        else:
+            print(f"Verified diffusion snapshot: {destination}")
+
+    if eval_names:
+        weights_root = (
+            Path(args.weights_root).expanduser().resolve()
+            if args.weights_root
+            else (repo_root / "weights")
+        )
+        for name in eval_names:
+            spec = EVAL_MODELS[name]
+            destination = (weights_root / spec["dirname"]).expanduser().resolve()
+            target = destination / spec["filename"] if spec["kind"] == "file" else destination
+            if not _eval_ready(spec["ready"], destination):
+                problems.append(f"{name}: incomplete or missing at {target}")
+            else:
+                print(f"Verified eval asset: {destination}")
+    return problems
+
+
 def download_diffusion_model(args: argparse.Namespace, repo_root: Path) -> None:
     spec = MODELS[args.model]
-    destination = Path(args.output) if args.output else repo_root / "weights" / spec["dirname"]
-    destination = destination.expanduser().resolve()
+    destination = resolve_diffusion_destination(args, repo_root)
     destination.mkdir(parents=True, exist_ok=True)
 
+    if diffusion_snapshot_ok(destination, model=args.model):
+        print(f"Ready: {destination}")
+        return
+
+    purge_truncated_weight_files(destination, model=args.model)
     print(f"Downloading {spec['repo_id']} -> {destination}")
     errors: list[str] = []
     sources = [args.source] if args.source != "auto" else ["modelscope", "huggingface"]
@@ -661,13 +939,17 @@ def download_diffusion_model(args: argparse.Namespace, repo_root: Path) -> None:
                     full=args.full,
                     model=args.model,
                 )
-            if _snapshot_ready(destination, model=args.model):
+            problems = verify_diffusion_snapshot(destination, model=args.model)
+            if not problems:
                 print(f"Ready: {destination}")
                 return
-            errors.append(f"{source}: download finished but weights are incomplete")
+            errors.append(f"{source}: download finished but weights failed integrity: {problems}")
+            print(f"{source} integrity check failed: {problems}")
+            purge_truncated_weight_files(destination, model=args.model)
         except Exception as exc:  # noqa: BLE001 - try the next public source
             errors.append(f"{source}: {exc}")
             print(f"{source} download failed: {exc}")
+            purge_truncated_weight_files(destination, model=args.model)
 
     raise SystemExit("Download failed:\n" + "\n".join(errors))
 
@@ -680,8 +962,25 @@ def main() -> None:
     if download_diffusion and args.model is None:
         args.model = "sd-turbo"
 
+    if args.verify_only:
+        problems = verify_requested_assets(args, repo_root)
+        if problems:
+            raise SystemExit("Integrity verification failed:\n" + "\n".join(problems))
+        print("Integrity verification passed")
+        return
+
     if download_diffusion:
         download_diffusion_model(args, repo_root)
+        problems = verify_diffusion_snapshot(
+            resolve_diffusion_destination(args, repo_root),
+            model=args.model,
+        )
+        if problems:
+            purge_truncated_weight_files(
+                resolve_diffusion_destination(args, repo_root),
+                model=args.model,
+            )
+            raise SystemExit("Integrity verification failed:\n" + "\n".join(problems))
 
     if eval_names:
         weights_root = (
@@ -698,6 +997,10 @@ def main() -> None:
                 revision=args.revision,
                 full=args.full,
             )
+            spec = EVAL_MODELS[name]
+            destination = (weights_root / spec["dirname"]).expanduser().resolve()
+            if not _eval_ready(spec["ready"], destination):
+                raise SystemExit(f"Integrity verification failed for {name} at {destination}")
 
 
 if __name__ == "__main__":

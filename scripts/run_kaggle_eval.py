@@ -282,6 +282,7 @@ def resolve_weights_dir(explicit: str | None, repo_root: Path) -> Path:
             env_path,
             "/kaggle/input/picgen-weights",
             "/kaggle/input/picgen-eval-weights",
+            "/tmp/weights",
             "/kaggle/working/weights",
             str(repo_root / "weights"),
             "/kaggle/input",
@@ -479,6 +480,20 @@ def write_subset_csv(rows: list[dict[str, str]], destination: Path) -> Path:
     return destination
 
 
+def _empty_cuda_cache() -> None:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            try:
+                torch.cuda.ipc_collect()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
 def release_generation_memory(model: Model | None = None) -> None:
     """Release a generation model and cached accelerator memory."""
     if model is not None:
@@ -489,14 +504,11 @@ def release_generation_memory(model: Model | None = None) -> None:
             except Exception:
                 pass
     gc.collect()
-    release_accelerator_memory()
     try:
-        import torch
-
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        release_accelerator_memory()
     except Exception:
         pass
+    _empty_cuda_cache()
 
 
 def release_scoring_memory() -> None:
@@ -514,14 +526,17 @@ def release_scoring_memory() -> None:
     except Exception:
         pass
     gc.collect()
-    release_accelerator_memory()
     try:
-        import torch
-
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        release_accelerator_memory()
     except Exception:
         pass
+    _empty_cuda_cache()
+
+
+def release_between_backends() -> None:
+    """Free PaliGemma / CUDA memory between generation backends or eval phases."""
+    release_scoring_memory()
+    release_generation_memory()
 
 
 def _item_fell_back(svg: str, raised: bool, model: Model | None = None) -> bool:
@@ -823,47 +838,46 @@ def render_markdown(report: dict[str, Any]) -> str:
         for system_name, payload in (dataset.get("systems") or {}).items():
             metrics = payload.get("metrics") or {}
             by_category = metrics.get("by_category") or {}
-            if not by_category:
-                continue
-            headers = (
-                "category",
-                "count",
-                "fail",
-                "fallback",
-                "mean_final",
-                "mean_vqa_adj",
-                "mean_aesthetic",
-                "mean_ocr_pen",
-                "mean_svg_bytes",
-                "mean_gen_s",
-            )
-            rows = []
-            ordered = [name for name in CATEGORY_ORDER if name in by_category]
-            ordered.extend(name for name in by_category if name not in ordered)
-            for category in ordered:
-                stats = by_category[category]
-                rows.append(
-                    (
-                        str(category),
-                        str(stats.get("count", 0)),
-                        str(stats.get("fail_count", 0)),
-                        str(stats.get("fallback_count", 0)),
-                        _format_score(stats.get("mean_final")),
-                        _format_score(stats.get("mean_vqa_adj", stats.get("mean_vqa_adjusted"))),
-                        _format_score(stats.get("mean_aesthetic")),
-                        _format_score(stats.get("mean_ocr_pen", stats.get("mean_ocr_penalty"))),
-                        _format_score(stats.get("mean_svg_bytes")),
-                        _format_score(stats.get("mean_gen_s")),
-                    )
+            if by_category:
+                headers = (
+                    "category",
+                    "count",
+                    "fail",
+                    "fallback",
+                    "mean_final",
+                    "mean_vqa_adj",
+                    "mean_aesthetic",
+                    "mean_ocr_pen",
+                    "mean_svg_bytes",
+                    "mean_gen_s",
                 )
-            lines.extend(
-                [
-                    f"#### {system_name} by category",
-                    "",
-                    _markdown_table(headers, rows),
-                    "",
-                ]
-            )
+                rows = []
+                ordered = [name for name in CATEGORY_ORDER if name in by_category]
+                ordered.extend(name for name in by_category if name not in ordered)
+                for category in ordered:
+                    stats = by_category[category]
+                    rows.append(
+                        (
+                            str(category),
+                            str(stats.get("count", 0)),
+                            str(stats.get("fail_count", 0)),
+                            str(stats.get("fallback_count", 0)),
+                            _format_score(stats.get("mean_final")),
+                            _format_score(stats.get("mean_vqa_adj", stats.get("mean_vqa_adjusted"))),
+                            _format_score(stats.get("mean_aesthetic")),
+                            _format_score(stats.get("mean_ocr_pen", stats.get("mean_ocr_penalty"))),
+                            _format_score(stats.get("mean_svg_bytes")),
+                            _format_score(stats.get("mean_gen_s")),
+                        )
+                    )
+                lines.extend(
+                    [
+                        f"#### {system_name} by category",
+                        "",
+                        _markdown_table(headers, rows),
+                        "",
+                    ]
+                )
             bottom = payload.get("bottom5") or payload.get("worst5") or []
             if bottom:
                 worst_headers = (
@@ -873,11 +887,15 @@ def render_markdown(report: dict[str, Any]) -> str:
                     "vqa_adj",
                     "aesthetic",
                     "ocr_pen",
+                    "ocr_chars",
+                    "ocr_text",
                     "svg_bytes",
                     "description",
                 )
                 worst_rows = []
                 for item in bottom:
+                    ocr_pen = item.get("ocr_pen", item.get("ocr_penalty"))
+                    show_ocr = isinstance(ocr_pen, (int, float)) and float(ocr_pen) < 1.0
                     worst_rows.append(
                         (
                             str(item.get("id") or ""),
@@ -885,7 +903,9 @@ def render_markdown(report: dict[str, Any]) -> str:
                             _format_score(item.get("final")),
                             _format_score(item.get("vqa_adj", item.get("vqa_adjusted"))),
                             _format_score(item.get("aesthetic")),
-                            _format_score(item.get("ocr_pen", item.get("ocr_penalty"))),
+                            _format_score(ocr_pen),
+                            str(item.get("ocr_chars") if show_ocr and item.get("ocr_chars") is not None else "-"),
+                            str(item.get("ocr_text") or "-").replace("|", "/") if show_ocr else "-",
                             str(item.get("svg_bytes") if item.get("svg_bytes") is not None else "-"),
                             str(item.get("description") or "").replace("|", "/"),
                         )
@@ -1035,6 +1055,90 @@ def enrich_category_breakdown(
     return metrics
 
 
+def _ocr_penalty_of(item: dict[str, Any]) -> float | None:
+    raw = item.get("ocr_penalty", item.get("ocr_pen"))
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    return None
+
+
+def _ocr_text_of(item: dict[str, Any]) -> str:
+    for key in ("ocr_text", "detected_text", "text"):
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
+def recover_ocr_diagnostics(
+    item: dict[str, Any],
+    weights_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Fill OCR text / character counts when the penalty shows detected glyphs."""
+    enriched = dict(item)
+    penalty = _ocr_penalty_of(enriched)
+    chars = enriched.get("ocr_chars", enriched.get("detected_chars"))
+    text = _ocr_text_of(enriched)
+    if penalty is None or penalty >= 1.0:
+        if chars is not None:
+            enriched["ocr_chars"] = chars
+        return enriched
+
+    if not text:
+        png_candidates: list[Path] = []
+        svg_path = enriched.get("svg_path")
+        if svg_path:
+            svg = Path(str(svg_path))
+            png_candidates.extend([svg.with_suffix(".png"), svg.parent / f"{svg.stem}.png"])
+        for png in png_candidates:
+            if not png.is_file():
+                continue
+            try:
+                from PIL import Image
+                from picgen.eval.ocr import detect_text
+
+                detection = detect_text(Image.open(png), weights_dir=weights_dir)
+            except Exception:
+                continue
+            detected = detection.get("text") or ""
+            if detected:
+                text = str(detected)
+            if chars is None and detection.get("detected_chars") is not None:
+                chars = detection.get("detected_chars")
+            if text:
+                break
+
+    if chars is not None:
+        try:
+            enriched["ocr_chars"] = int(chars)
+        except (TypeError, ValueError):
+            enriched["ocr_chars"] = chars
+    enriched["ocr_text"] = text
+    return enriched
+
+
+def enrich_ocr_diagnostics(
+    details: list[dict[str, Any]],
+    weights_dir: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    return [recover_ocr_diagnostics(item, weights_dir=weights_dir) for item in details]
+
+
+def persist_item_diagnostics(eval_dir: Path, details: list[dict[str, Any]]) -> None:
+    """Rewrite per-item JSON so OCR text / counts are available after scoring."""
+    if not details:
+        return
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    (eval_dir / "details.json").write_text(json.dumps(details, indent=2), encoding="utf-8")
+    items_dir = eval_dir / "items"
+    items_dir.mkdir(parents=True, exist_ok=True)
+    for item in details:
+        item_id = item.get("id")
+        if item_id is None:
+            continue
+        (items_dir / f"{item_id}.json").write_text(json.dumps(item, indent=2), encoding="utf-8")
+
+
 def bottom_scoring_prompts(details: list[dict[str, Any]], limit: int = 5) -> list[dict[str, Any]]:
     ranked = sorted(
         details,
@@ -1045,18 +1149,26 @@ def bottom_scoring_prompts(details: list[dict[str, Any]], limit: int = 5) -> lis
     )
     worst: list[dict[str, Any]] = []
     for item in ranked[: max(0, int(limit))]:
-        worst.append(
-            {
-                "id": item.get("id"),
-                "category": item.get("category") or "",
-                "final": item.get("final"),
-                "vqa_adj": item.get("vqa_adjusted", item.get("vqa_adj")),
-                "aesthetic": item.get("aesthetic"),
-                "ocr_pen": item.get("ocr_penalty", item.get("ocr_pen")),
-                "svg_bytes": item.get("svg_bytes"),
-                "description": item.get("description") or "",
-            }
-        )
+        payload = {
+            "id": item.get("id"),
+            "category": item.get("category") or "",
+            "final": item.get("final"),
+            "vqa_adj": item.get("vqa_adjusted", item.get("vqa_adj")),
+            "aesthetic": item.get("aesthetic"),
+            "ocr_pen": item.get("ocr_penalty", item.get("ocr_pen")),
+            "svg_bytes": item.get("svg_bytes"),
+            "description": item.get("description") or "",
+        }
+        penalty = _ocr_penalty_of(item)
+        if penalty is not None and penalty < 1.0:
+            if item.get("ocr_chars") is not None:
+                payload["ocr_chars"] = item.get("ocr_chars")
+            text = _ocr_text_of(item)
+            if text:
+                payload["ocr_text"] = text
+            elif item.get("ocr_chars") is not None:
+                payload["ocr_text"] = ""
+        worst.append(payload)
     return worst
 
 
@@ -1173,36 +1285,48 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
                 system,
                 getattr(args, "results_from", None),
             )
-            if skip_generate and (
-                (results_dir / "summary.json").exists() or any(results_dir.glob("*.svg"))
-            ):
-                if (results_dir / "summary.json").exists():
-                    generation = json.loads((results_dir / "summary.json").read_text(encoding="utf-8"))
+            try:
+                if skip_generate and (
+                    (results_dir / "summary.json").exists() or any(results_dir.glob("*.svg"))
+                ):
+                    if (results_dir / "summary.json").exists():
+                        generation = json.loads((results_dir / "summary.json").read_text(encoding="utf-8"))
+                    else:
+                        generation = _generation_summary(system, [], 0.0)
+                elif system == "default_svg":
+                    generation = generate_default_svg(rows, output_dir / dataset["name"] / system)
+                    results_dir = output_dir / dataset["name"] / system
                 else:
-                    generation = _generation_summary(system, [], 0.0)
-            elif system == "default_svg":
-                generation = generate_default_svg(rows, output_dir / dataset["name"] / system)
-                results_dir = output_dir / dataset["name"] / system
-            else:
-                generation = generate_system_svg(
-                    rows,
-                    output_dir / dataset["name"] / system,
-                    system=system,
-                    args=args,
-                    weights_dir=weights_dir,
-                    questions_by_id=questions_by_id,
-                )
+                    generation = generate_system_svg(
+                        rows,
+                        output_dir / dataset["name"] / system,
+                        system=system,
+                        args=args,
+                        weights_dir=weights_dir,
+                        questions_by_id=questions_by_id,
+                    )
+                    results_dir = output_dir / dataset["name"] / system
+            except Exception as exc:  # noqa: BLE001 - keep remaining backends running
+                print(f"Generation failed for {system}: {exc}")
+                generation = _generation_summary(system, [], 0.0)
+                generation["error"] = str(exc)
+                generation["status"] = "FAILED"
                 results_dir = output_dir / dataset["name"] / system
             generated[system] = {"generation": generation, "results_dir": results_dir}
             release_generation_memory()
+            if not skip_score:
+                release_between_backends()
 
         # Drop generation models before loading PaliGemma 2 10B + CLIP.
         release_generation_memory()
 
         systems_payload: dict[str, Any] = {}
         if not skip_score:
-            # Touch the shared loader so OCR and VQA reuse one GPU-aware instance.
-            load_paligemma(str(weights_dir))
+            try:
+                # Touch the shared loader so OCR and VQA reuse one GPU-aware instance.
+                load_paligemma(str(weights_dir))
+            except Exception as exc:  # noqa: BLE001 - scoring can still fall back
+                print(f"PaliGemma preload failed: {exc}")
         try:
             for system in systems:
                 generation = generated[system]["generation"]
@@ -1219,39 +1343,54 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
                             "max_elapsed_seconds",
                             "resolved_backend",
                             "fallback_count",
+                            "status",
+                            "error",
                         )
                     },
                     "fallback_count": fallback_count,
                     "metrics": {},
                     "bottom5": [],
                     "worst5": [],
+                    "items": [],
+                    "status": generation.get("status") or "OK",
                 }
                 if skip_score:
                     systems_payload[system] = payload
+                    release_generation_memory()
                     continue
-                scored = score_results_dir(
-                    results_dir=results_dir,
-                    descriptions_csv=subset_csv,
-                    questions_path=resolved_questions,
-                    output_dir=output_dir / dataset["name"] / f"{system}_eval",
-                    weights_dir=str(weights_dir),
-                    apply_preprocess=bool(args.preprocess),
-                )
-                details = list(scored.get("items") or [])
-                metrics = enrich_category_breakdown(compact_metrics(scored), details, generation)
-                worst = bottom_scoring_prompts(details, limit=5)
-                payload["metrics"] = metrics
-                payload["bottom5"] = worst
-                payload["worst5"] = worst
+                try:
+                    scored = score_results_dir(
+                        results_dir=results_dir,
+                        descriptions_csv=subset_csv,
+                        questions_path=resolved_questions,
+                        output_dir=output_dir / dataset["name"] / f"{system}_eval",
+                        weights_dir=str(weights_dir),
+                        apply_preprocess=bool(args.preprocess),
+                    )
+                    details = enrich_ocr_diagnostics(list(scored.get("items") or []), weights_dir=weights_dir)
+                    persist_item_diagnostics(output_dir / dataset["name"] / f"{system}_eval", details)
+                    metrics = enrich_category_breakdown(compact_metrics(scored), details, generation)
+                    worst = bottom_scoring_prompts(details, limit=5)
+                    payload["metrics"] = metrics
+                    payload["bottom5"] = worst
+                    payload["worst5"] = worst
+                    payload["items"] = details
+                    sources = metrics.get("score_sources") or {}
+                    for key in merged_sources:
+                        for value in sources.get(key) or []:
+                            if value:
+                                merged_sources[key].add(str(value))
+                except Exception as exc:  # noqa: BLE001 - record failure, keep the report
+                    print(f"Scoring failed for {system}: {exc}")
+                    payload["status"] = "FAILED"
+                    payload["error"] = str(exc)
                 systems_payload[system] = payload
-                sources = metrics.get("score_sources") or {}
-                for key in merged_sources:
-                    for value in sources.get(key) or []:
-                        if value:
-                            merged_sources[key].add(str(value))
+                gc.collect()
+                _empty_cuda_cache()
         finally:
             if not skip_score:
                 release_scoring_memory()
+            release_between_backends()
 
         report["datasets"][dataset["name"]] = {
             "label": dataset["label"],
