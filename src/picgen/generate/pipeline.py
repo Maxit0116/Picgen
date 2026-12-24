@@ -157,6 +157,20 @@ class DiffusionSvgBackend:
         self.last_metric_stats: list[dict[str, Any]] = []
         self.last_rerank_stats: list[dict[str, Any]] = []
 
+    def release(self) -> None:
+        """Free the diffusion pipeline and cached GPU memory."""
+        self.unload()
+
+    def unload(self) -> None:
+        """Drop loaded diffusion weights so a later generate() can reload them."""
+        diffusion = getattr(self, "diffusion", None)
+        releaser = getattr(diffusion, "release", None) or getattr(diffusion, "unload", None)
+        if callable(releaser):
+            try:
+                releaser()
+            except Exception:
+                LOGGER.debug("failed to release diffusion backend", exc_info=True)
+
     def cancel_generation(self) -> None:
         """Ask an in-flight generate() to stop after the current candidate."""
         self._cancel.set()

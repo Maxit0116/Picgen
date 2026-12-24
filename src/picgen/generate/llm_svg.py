@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import logging
@@ -662,3 +663,38 @@ class LLMSVGBackend:
             )
         generated = output_ids[0][inputs["input_ids"].shape[-1] :]
         return tokenizer.decode(generated, skip_special_tokens=True)
+
+    def release(self) -> None:
+        """Free the loaded causal LM and cached GPU memory."""
+        self.unload()
+
+    def unload(self) -> None:
+        """Drop LLM weights so a later generate() can reload them."""
+        model = self._model
+        tokenizer = self._tokenizer
+        torch_module = self._torch
+        self._model = None
+        self._tokenizer = None
+        self.available = False
+        if model is not None:
+            to_method = getattr(model, "to", None)
+            if callable(to_method):
+                try:
+                    to_method("cpu")
+                except Exception:
+                    LOGGER.debug("failed to move LLM SVG model to CPU during unload", exc_info=True)
+            del model
+        del tokenizer
+        gc.collect()
+        if torch_module is None:
+            return
+        cuda = getattr(torch_module, "cuda", None)
+        if cuda is None:
+            return
+        try:
+            is_available = getattr(cuda, "is_available", None)
+            empty_cache = getattr(cuda, "empty_cache", None)
+            if callable(is_available) and is_available() and callable(empty_cache):
+                empty_cache()
+        except Exception:
+            LOGGER.debug("CUDA cache cleanup failed after LLM SVG unload", exc_info=True)
