@@ -24,7 +24,7 @@ from picgen.vectorize.vtracer_backend import (
 )
 
 _HARD_LIMIT = 10000
-_TARGET_LOW = 9400
+_TARGET_LOW = 7000
 
 
 def _assert_legal_svg(svg: str, byte_budget: int = _HARD_LIMIT) -> None:
@@ -164,7 +164,7 @@ def test_detailed_image_improves_budget_utilization():
     assert optimized_size >= coarse_size
     if optimized_size < _TARGET_LOW:
         dense = polygons_to_svg(
-            extract_polygons(labels, palette, epsilon_ratio=0.0024, min_area=8.0),
+            extract_polygons(labels, palette, epsilon_ratio=0.0072, min_area=40.0),
             labels,
             palette,
             max_bytes=_HARD_LIMIT,

@@ -14,6 +14,7 @@ from PIL import Image
 from picgen.svg.constraints import SVGConstraints
 from picgen.svg.sanitize import ensure_valid_svg, sanitize_svg
 from picgen.vectorize.quantize import ImageLike
+from picgen.vectorize.artifacts import estimate_text_artifact_risk
 from picgen.vectorize.to_svg import compact_hex_color, compact_path_d, image_to_svg
 
 LOGGER = logging.getLogger("picgen.vectorize.vtracer")
@@ -21,9 +22,9 @@ LOGGER = logging.getLogger("picgen.vectorize.vtracer")
 _DEFAULT_CANVAS = 384
 _HARD_MAX_BYTES = 10000
 _DEFAULT_BYTE_BUDGET = 10000
-_TARGET_BYTES = 9700
-_TARGET_LOW_BYTES = 9400
-_TARGET_HIGH_BYTES = 9800
+_TARGET_BYTES = 8200
+_TARGET_LOW_BYTES = 7000
+_TARGET_HIGH_BYTES = 9000
 _SVG_NS = "http://www.w3.org/2000/svg"
 _COLOR_ATTRS = ("fill", "stroke", "stop-color", "flood-color", "lighting-color", "color")
 _WHITESPACE_RE = re.compile(r">\s+<")
@@ -32,8 +33,8 @@ _WHITESPACE_RE = re.compile(r">\s+<")
 _VTRACER_ATTEMPTS: tuple[dict[str, Any], ...] = (
     {
         "mode": "polygon",
-        "filter_speckle": 4,
-        "max_colors": 12,
+        "filter_speckle": 8,
+        "max_colors": 7,
         "path_precision": 1,
         "optimize": 2,
         "simplify": 1.0,
@@ -41,8 +42,8 @@ _VTRACER_ATTEMPTS: tuple[dict[str, Any], ...] = (
     },
     {
         "mode": "polygon",
-        "filter_speckle": 6,
-        "max_colors": 10,
+        "filter_speckle": 10,
+        "max_colors": 6,
         "path_precision": 1,
         "optimize": 2,
         "simplify": 1.2,
@@ -51,7 +52,7 @@ _VTRACER_ATTEMPTS: tuple[dict[str, Any], ...] = (
     {
         "mode": "polygon",
         "filter_speckle": 8,
-        "max_colors": 8,
+        "max_colors": 6,
         "path_precision": 1,
         "optimize": 2,
         "simplify": 1.5,
@@ -246,8 +247,8 @@ def _budget_window(byte_budget: int) -> tuple[int, int, int]:
     hard = _hard_budget(byte_budget)
     if hard >= _TARGET_HIGH_BYTES:
         return hard, _TARGET_LOW_BYTES, _TARGET_BYTES
-    target = max(1, min(hard, int(round(hard * 0.97))))
-    low = max(1, min(target, int(round(hard * 0.94))))
+    target = max(1, min(hard, int(round(hard * 0.82))))
+    low = max(1, min(target, int(round(hard * 0.70))))
     return hard, low, target
 
 
@@ -258,22 +259,33 @@ def _is_better_candidate(
     low: int,
     target: int,
     hard: int,
+    risk: float = 0.0,
+    best_risk: float = 0.0,
 ) -> bool:
     if size > hard:
         return False
     if best_size is None:
         return True
-    size_in_window = low <= size <= hard
-    best_in_window = low <= best_size <= hard
+    high = min(hard, _TARGET_HIGH_BYTES) if hard >= _TARGET_HIGH_BYTES else hard
+    size_in_window = low <= size <= high
+    best_in_window = low <= best_size <= high
+    if abs(risk - best_risk) >= 0.08:
+        if size_in_window == best_in_window or (size <= hard and best_size <= hard):
+            if risk != best_risk and abs(size - best_size) <= 900:
+                return risk < best_risk
     if size_in_window != best_in_window:
         return size_in_window
     if not size_in_window:
-        return size > best_size
+        if size < low and best_size < low:
+            return size > best_size
+        if size > high and best_size > high:
+            return size < best_size
+        return size_in_window
     size_delta = abs(size - target)
     best_delta = abs(best_size - target)
     if size_delta != best_delta:
         return size_delta < best_delta
-    return size > best_size
+    return risk < best_risk
 
 
 def trim_svg_to_budget(svg_code: str, byte_budget: int = _DEFAULT_BYTE_BUDGET) -> str:
@@ -464,6 +476,7 @@ def image_to_svg_vtracer(
     last_error: Exception | None = None
     best_svg: str | None = None
     best_size: int | None = None
+    best_risk = 1.0
     for settings in attempts:
         try:
             raw_svg = _convert_with_vtracer(vtracer, pil_image, settings)
@@ -474,16 +487,22 @@ def image_to_svg_vtracer(
                 )
                 continue
             size = len(finalized.encode("utf-8"))
-            if _is_better_candidate(size, best_size, low=low, target=target, hard=budget):
-                best_svg, best_size = finalized, size
+            risk = estimate_text_artifact_risk(finalized)
+            if _is_better_candidate(
+                size,
+                best_size,
+                low=low,
+                target=target,
+                hard=budget,
+                risk=risk,
+                best_risk=best_risk,
+            ):
+                best_svg, best_size, best_risk = finalized, size, risk
             LOGGER.info(
                 "vtracer conversion candidate bytes=%s settings=%s",
                 size,
                 settings.get("max_colors"),
             )
-            if best_size is not None and low <= best_size <= budget:
-                if abs(best_size - target) <= 120 or best_size <= _TARGET_HIGH_BYTES:
-                    break
         except Exception as exc:  # noqa: BLE001 - any tracer failure should fall back
             last_error = exc
             LOGGER.exception("vtracer conversion failed; trying next settings or OpenCV fallback")
