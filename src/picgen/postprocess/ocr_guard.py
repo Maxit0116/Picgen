@@ -34,6 +34,7 @@ class OcrGuardConfig:
     pad: int = _DEFAULT_PAD
     revectorize: bool = True
     weights_dir: str | None = None
+    conservative: bool = True
 
 
 @dataclass
@@ -201,7 +202,12 @@ def assess_ocr_risk(
     over_chars = detected_chars > int(cfg.char_threshold)
     over_penalty = penalty < float(cfg.penalty_threshold)
     has_regions = bool(regions)
-    risk = bool(over_chars or over_penalty or (has_regions and heuristic_chars > int(cfg.char_threshold)))
+    if cfg.conservative and (detection.get("source") or "proxy") == "proxy":
+        # Proxy OCR is noisy on illustrations. Require a text-like region so
+        # isolated shape edges never count as a false-positive hit.
+        risk = bool(has_regions and (over_chars or over_penalty or heuristic_chars > int(cfg.char_threshold)))
+    else:
+        risk = bool(over_chars or over_penalty or (has_regions and heuristic_chars > int(cfg.char_threshold)))
     strategy = cfg.strategy if cfg.strategy in {"rerank", "suppress", "both"} else "both"
     needs_resample = bool(risk and strategy in {"rerank", "both"})
     priority_scale = float(cfg.priority_scale) if needs_resample else 1.0
@@ -218,6 +224,7 @@ def assess_ocr_risk(
         "priority_scale": priority_scale,
         "strategy": strategy,
         "char_threshold": int(cfg.char_threshold),
+        "conservative": bool(cfg.conservative),
         "missing_models": list(detection.get("missing_models") or []),
     }
 
@@ -304,19 +311,31 @@ def apply_ocr_guard(
     if report["risk"] and strategy in {"suppress", "both"}:
         regions = report["regions"]
         if not regions and int(report["detected_chars"]) > int(cfg.char_threshold):
-            height, width = _as_rgb_array(image).shape[:2]
-            regions = [{"x": 0, "y": 0, "w": width, "h": height, "glyphs": int(report["detected_chars"])}]
-        out_image = suppress_text_regions(image, regions, pad=cfg.pad)
-        changed = True
-        report["suppressed"] = True
-        report["regions_suppressed"] = len(regions)
-        after = assess_ocr_risk(out_image, cfg)
-        report["after_detected_chars"] = after["detected_chars"]
-        report["after_penalty"] = after["penalty"]
-        report["after_heuristic_chars"] = after["heuristic_chars"]
-        if cfg.revectorize:
-            out_svg = ensure_valid_svg(image_to_svg(out_image))
-            report["revectorized"] = True
+            if cfg.conservative:
+                # Never flatten the whole canvas on a proxy hit without a
+                # confirmed text-like region; that destroys composition.
+                regions = []
+            else:
+                height, width = _as_rgb_array(image).shape[:2]
+                regions = [{"x": 0, "y": 0, "w": width, "h": height, "glyphs": int(report["detected_chars"])}]
+        if regions:
+            out_image = suppress_text_regions(image, regions, pad=cfg.pad)
+            changed = True
+            report["suppressed"] = True
+            report["regions_suppressed"] = len(regions)
+            after = assess_ocr_risk(out_image, cfg)
+            report["after_detected_chars"] = after["detected_chars"]
+            report["after_penalty"] = after["penalty"]
+            report["after_heuristic_chars"] = after["heuristic_chars"]
+            if cfg.revectorize:
+                out_svg = ensure_valid_svg(image_to_svg(out_image))
+                report["revectorized"] = True
+            else:
+                report["revectorized"] = False
+        else:
+            report["suppressed"] = False
+            report["revectorized"] = False
+            report["regions_suppressed"] = 0
     else:
         report["suppressed"] = False
         report["revectorized"] = False

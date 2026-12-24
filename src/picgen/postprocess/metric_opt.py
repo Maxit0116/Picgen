@@ -6,7 +6,10 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+import cv2
+import numpy as np
 from lxml import etree
+from PIL import Image, ImageEnhance, ImageFilter
 
 from picgen.eval.ocr import detect_text
 from picgen.postprocess.ocr_guard import OcrGuardConfig, apply_ocr_guard, assess_ocr_risk
@@ -30,6 +33,12 @@ class MetricOptConfig:
     min_shape_area_ratio: float = _DEFAULT_MIN_AREA_RATIO
     ocr_guard: OcrGuardConfig | None = None
     weights_dir: str | None = None
+    raster_enhance: bool = False
+    enhance_contrast: float = 1.08
+    enhance_saturation: float = 1.05
+    enhance_figure_ground: float = 0.12
+    enhance_edge_clarity: float = 0.16
+    enhance_clahe_clip: float = 1.5
 
 
 @dataclass
@@ -312,6 +321,117 @@ def _trim_to_budget(svg: str, max_bytes: int = _MAX_SVG_BYTES) -> str:
     return ensure_valid_svg(current)
 
 
+def _as_rgb_image(image: Any) -> Image.Image:
+    if isinstance(image, Image.Image):
+        return image.convert("RGB")
+    array = np.asarray(image)
+    if array.ndim == 2:
+        array = np.stack([array, array, array], axis=-1)
+    return Image.fromarray(array[..., :3].astype(np.uint8), mode="RGB")
+
+
+def _clip_enhance_amount(value: float, lo: float, hi: float, default: float) -> float:
+    try:
+        amount = float(value)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, amount))
+
+
+def _border_median_color(rgb: np.ndarray) -> np.ndarray:
+    height, width = rgb.shape[:2]
+    border = np.concatenate(
+        [
+            rgb[0, :, :],
+            rgb[-1, :, :],
+            rgb[1:-1, 0, :],
+            rgb[1:-1, -1, :],
+        ],
+        axis=0,
+    )
+    if border.size == 0:
+        return np.median(rgb.reshape(-1, 3), axis=0)
+    return np.median(border, axis=0)
+
+
+def _separate_figure_ground(rgb: np.ndarray, strength: float) -> np.ndarray:
+    """Gently lift subject contrast and calm background texture.
+
+    The official preprocess median / JPEG / crop stack washes out weak
+    figure-ground structure. A mild, large-scale separation survives that
+    ensemble without introducing letter-sized speckles.
+    """
+    amount = _clip_enhance_amount(strength, 0.0, 0.45, 0.0)
+    if amount <= 0.0:
+        return rgb
+    background = _border_median_color(rgb).astype(np.float32)
+    pixels = rgb.astype(np.float32)
+    delta = np.linalg.norm(pixels - background, axis=2)
+    scale = float(np.percentile(delta, 85)) or 1.0
+    mask = np.clip(delta / scale, 0.0, 1.0)
+    mask = cv2.GaussianBlur(mask, (0, 0), sigmaX=3.0)
+    mask = mask[..., None]
+    lifted = pixels + amount * 28.0 * (pixels - background) * mask
+    calmed = pixels * (1.0 - 0.35 * amount) + background * (0.35 * amount)
+    mixed = lifted * mask + calmed * (1.0 - mask)
+    return np.clip(np.rint(mixed), 0, 255).astype(np.uint8)
+
+
+def _apply_clahe(rgb: np.ndarray, clip_limit: float) -> np.ndarray:
+    clip = _clip_enhance_amount(clip_limit, 0.0, 3.0, 0.0)
+    if clip <= 0.0:
+        return rgb
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
+    lightness, chroma_a, chroma_b = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=max(1.0, clip), tileGridSize=(8, 8))
+    lightness = clahe.apply(lightness)
+    merged = cv2.merge((lightness, chroma_a, chroma_b))
+    return cv2.cvtColor(merged, cv2.COLOR_LAB2RGB)
+
+
+def _mild_unsharp(image: Image.Image, amount: float) -> Image.Image:
+    strength = _clip_enhance_amount(amount, 0.0, 0.6, 0.0)
+    if strength <= 0.0:
+        return image
+    blurred = image.filter(ImageFilter.GaussianBlur(radius=1.05))
+    src = np.asarray(image, dtype=np.float32)
+    base = np.asarray(blurred, dtype=np.float32)
+    sharpened = src + strength * (src - base)
+    return Image.fromarray(np.clip(np.rint(sharpened), 0, 255).astype(np.uint8), mode="RGB")
+
+
+def enhance_raster_for_metrics(
+    image: Any,
+    config: MetricOptConfig | None = None,
+) -> Image.Image:
+    """Apply gentle pre-vectorization aesthetic / preprocess-robust enhancement.
+
+    Defaults stay conservative: contrast, saturation, figure-ground separation,
+    and edge clarity are small enough to survive official resize / JPEG /
+    median / FFT preprocessing without creating text-like high-frequency marks.
+    When ``config`` is omitted or ``raster_enhance`` is False, the RGB image is
+    returned unchanged.
+    """
+    rgb_image = _as_rgb_image(image)
+    cfg = config or MetricOptConfig()
+    if not cfg.enabled or not cfg.raster_enhance:
+        return rgb_image
+
+    array = np.asarray(rgb_image, dtype=np.uint8)
+    array = _separate_figure_ground(array, cfg.enhance_figure_ground)
+    array = _apply_clahe(array, cfg.enhance_clahe_clip)
+    enhanced = Image.fromarray(array, mode="RGB")
+
+    contrast = _clip_enhance_amount(cfg.enhance_contrast, 0.85, 1.25, 1.08)
+    saturation = _clip_enhance_amount(cfg.enhance_saturation, 0.85, 1.25, 1.05)
+    if abs(contrast - 1.0) > 1e-6:
+        enhanced = ImageEnhance.Contrast(enhanced).enhance(contrast)
+    if abs(saturation - 1.0) > 1e-6:
+        enhanced = ImageEnhance.Color(enhanced).enhance(saturation)
+    enhanced = _mild_unsharp(enhanced, cfg.enhance_edge_clarity)
+    return enhanced.convert("RGB")
+
+
 def apply_metric_opt(
     svg: str,
     config: MetricOptConfig | None = None,
@@ -320,7 +440,7 @@ def apply_metric_opt(
     description: str = "",
     collect_ocr: bool = True,
 ) -> MetricOptResult:
-    """Apply optional OCR suppression and aesthetic cleanup.
+    """Apply optional OCR suppression, raster enhancement, and aesthetic cleanup.
 
     When ``config.enabled`` is False (the default), this is a strict no-op and
     returns the original SVG string unchanged.
@@ -345,6 +465,15 @@ def apply_metric_opt(
     current = original
     applied: list[str] = []
     ocr_report: dict[str, Any] | None = None
+    working_image = image
+
+    if cfg.raster_enhance and image is not None:
+        enhanced = enhance_raster_for_metrics(image, cfg)
+        from picgen.vectorize import image_to_svg
+
+        current = ensure_valid_svg(image_to_svg(enhanced))
+        working_image = enhanced
+        applied.append("raster_enhance")
 
     if cfg.ocr_suppression:
         guard_cfg = cfg.ocr_guard or OcrGuardConfig(
@@ -353,7 +482,7 @@ def apply_metric_opt(
             revectorize=True,
             weights_dir=cfg.weights_dir,
         )
-        source: Any = image if image is not None else current
+        source: Any = working_image if working_image is not None else current
         guarded = apply_ocr_guard(source, guard_cfg)
         ocr_report = guarded.report
         if guarded.changed and guarded.svg:
@@ -399,6 +528,7 @@ def apply_metric_opt(
         },
         "ocr_suppression": bool(cfg.ocr_suppression),
         "aesthetic_cleanup": bool(cfg.aesthetic_cleanup),
+        "raster_enhance": bool(cfg.raster_enhance),
         "rerank_weight_ocr": float(cfg.rerank_weight_ocr),
         "ocr_report": ocr_report,
         "description": description,
