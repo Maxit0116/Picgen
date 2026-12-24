@@ -13,8 +13,12 @@ STYLE_SUFFIX = (
 NEGATIVE_PROMPT = (
     "text, letters, words, caption, watermark, signature, logo, typography, "
     "label, title, writing, alphabet, lettering, subtitle, numbers as text, "
+    "handwriting, username, copyright, extra letters, "
     "photorealism, photorealistic, photograph, photo, realistic, 3d render, "
+    "photorealistic noise, camera noise, film grain, "
     "soft focus, blurry, noisy, grain, jpeg artifacts, extra details, "
+    "tiny textures, messy texture, intricate microdetail, busy pattern, "
+    "cluttered background, noisy background, "
     "people, person, face, mannequin, model wearing"
 )
 
@@ -242,17 +246,24 @@ _CATEGORY_PROMPT_EXTRAS: dict[str, tuple[str, ...]] = {
         "clear horizon and layered depth",
         "simple sky and ground planes",
         "natural limited palette",
+        "bold readable landforms",
     ),
     "abstract": (
         "geometric abstract composition",
-        "bold flat color blocks",
+        "bold balanced geometric composition",
+        "harmonious color palette",
+        "clean layered shapes",
+        "gallery-grade graphic design",
         "no scenery, shapes only",
         "balanced negative space",
     ),
     "fashion": (
         "isolated garment only",
-        "product shot",
-        "empty background",
+        "clean centered garment or accessory illustration",
+        "vibrant cohesive colors",
+        "crisp bold silhouette",
+        "uncluttered studio background",
+        "high figure-ground contrast",
         "centered clothing item",
     ),
     "animals": (
@@ -260,38 +271,68 @@ _CATEGORY_PROMPT_EXTRAS: dict[str, tuple[str, ...]] = {
         "simple uncluttered background",
         "readable silhouette",
         "centered wildlife illustration",
+        "clean fur or feather shapes",
     ),
     "plants": (
         "botanical illustration",
         "centered plant or flower",
         "simple pot or ground plane",
         "clean leaf shapes",
+        "bold plant silhouette",
     ),
     "food": (
         "plated food still life",
         "simple table surface",
         "appetizing flat colors",
         "centered dish",
+        "clean food silhouette",
     ),
     "tools": (
         "isolated tool product shot",
         "empty background",
         "clear mechanical silhouette",
         "centered object",
+        "high contrast hardware shapes",
     ),
     "vehicles": (
         "side view of the vehicle",
         "simple background",
         "recognizable silhouette",
         "centered transport illustration",
+        "clean body panels",
     ),
     "furniture": (
         "isolated furniture piece",
         "simple empty room or backdrop",
         "clear furniture silhouette",
         "centered object",
+        "uncluttered studio background",
     ),
 }
+
+_CATEGORY_NEGATIVE_EXTRAS: dict[str, tuple[str, ...]] = {
+    "fashion": (
+        "runway",
+        "fashion model",
+        "person wearing clothes",
+        "hanger clutter",
+        "wrinkled messy fabric photo",
+        "photoreal textile weave",
+    ),
+    "abstract": (
+        "landscape scenery",
+        "figurative scene",
+        "busy collage",
+        "representational objects",
+        "photographic abstraction",
+    ),
+    "landscapes": (
+        "indoor room",
+        "close-up portrait",
+        "tiny distant clutter",
+    ),
+}
+
 
 def _normalize_category(category: str | None) -> str | None:
     if category is None:
@@ -363,5 +404,8 @@ def build_prompt(description: str, category: str | None = None) -> str:
 
 def build_negative_prompt(category: str | None = None) -> str:
     """Return the shared negative prompt that suppresses text and photorealism."""
-    _ = category  # reserved for future category-specific negatives; signature stays compatible
-    return NEGATIVE_PROMPT
+    routed = _normalize_category(category)
+    extras = _CATEGORY_NEGATIVE_EXTRAS.get(routed or "", ())
+    if not extras:
+        return NEGATIVE_PROMPT
+    return f"{NEGATIVE_PROMPT}, {', '.join(extras)}"
