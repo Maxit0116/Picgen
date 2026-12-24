@@ -41,13 +41,20 @@ def test_kaggle_full_eval_notebook_bootstraps_tmp_weights_and_retries():
     assert "clip" in text
     assert "aesthetic" in text
     assert "/kaggle/input/paligemma-2/transformers/paligemma2-10b-mix-448/1" in text
+    assert "/kaggle/input/models/google/paligemma-2/transformers/paligemma2-10b-mix-448/1" in text
     assert "paligemma2-10b-mix-448" in text
-    assert "symlink_to" in text
+    assert "ensure_kaggle_paligemma" in text
+    assert "WARNING: mounted PaliGemma model is missing" not in text
     assert "PICGEN_OFFLINE" in text
     assert "PICGEN_WEIGHTS" in text
     assert "run_kaggle_eval.py" in text
     assert "--require-real-scores" in text
     assert "CUDA" in text
+    helper = (ROOT / "src" / "picgen" / "eval" / "paligemma_mount.py").read_text(encoding="utf-8")
+    assert "symlink_to" in helper
+    assert "models/google/paligemma-2/transformers/" in helper
+    assert "aborting before generation" in helper
+    assert "Directories under" in helper
 
 
 def test_kaggle_full_eval_notebook_records_failed_configs_and_skips_submission():
