@@ -12,9 +12,11 @@ from picgen.vectorize.quantize import RGB
 
 Ring: TypeAlias = tuple[tuple[int, int], ...]
 
-_DEFAULT_MIN_AREA_RATIO = 0.00055
-_MIN_BBOX_SIDE = 3
-_MIN_SPECKLE_SIDE = 5
+_DEFAULT_MIN_AREA_RATIO = 0.00155
+_MIN_BBOX_SIDE = 4
+_MIN_SPECKLE_SIDE = 7
+_DARK_LUMA = 86.0
+_SQUIGGLE_AREA_RATIO = 0.012
 
 
 @dataclass(frozen=True)
@@ -55,10 +57,42 @@ def _denoise_mask(mask: np.ndarray) -> np.ndarray:
     return closed
 
 
+def _luminance(color: RGB) -> float:
+    r, g, b = (int(color[0]), int(color[1]), int(color[2]))
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def _is_dark_squiggle(
+    contour: np.ndarray,
+    area: float,
+    color: RGB,
+    canvas_area: float,
+) -> bool:
+    """Drop thin dark high-contrast fragments that read as handwriting."""
+    if _luminance(color) > _DARK_LUMA:
+        return False
+    if area >= canvas_area * 0.035:
+        return False
+    _x, _y, width, height = cv2.boundingRect(contour)
+    short_side = min(width, height)
+    long_side = max(width, height)
+    bbox_area = float(max(1, width * height))
+    solidity = area / bbox_area
+    thin = short_side <= 12 and long_side >= 18
+    elongated = long_side / max(1, short_side) >= 3.2
+    sparse = solidity < 0.34
+    small = area < canvas_area * _SQUIGGLE_AREA_RATIO
+    band = thin and long_side >= 28
+    return bool(band or (small and (thin or elongated or sparse)))
+
+
 def _is_negligible_contour(
     contour: np.ndarray,
     area: float,
     area_floor: float,
+    *,
+    color: RGB | None = None,
+    canvas_area: float | None = None,
 ) -> bool:
     """Return True for speckles that waste bytes and vanish under preprocessing."""
     if area < area_floor:
@@ -70,8 +104,13 @@ def _is_negligible_contour(
         return True
     bbox_area = float(max(1, width * height))
     solidity = area / bbox_area
-    if solidity < 0.12 and area < area_floor * 3.0:
+    if solidity < 0.16 and area < area_floor * 3.5:
         return True
+    if min(width, height) <= 5 and max(width, height) >= 12 and area < area_floor * 4.0:
+        return True
+    if color is not None and canvas_area is not None:
+        if _is_dark_squiggle(contour, area, color, canvas_area):
+            return True
     return False
 
 
@@ -80,7 +119,7 @@ def extract_polygons(
     palette: Sequence[RGB],
     *,
     min_area: float | None = None,
-    epsilon_ratio: float = 0.008,
+    epsilon_ratio: float = 0.012,
     denoise: bool = True,
 ) -> list[Polygon]:
     """Trace each palette color into simplified polygons.
@@ -117,7 +156,13 @@ def extract_polygons(
                 continue
 
             area = float(cv2.contourArea(contour))
-            if _is_negligible_contour(contour, area, area_floor):
+            if _is_negligible_contour(
+                contour,
+                area,
+                area_floor,
+                color=color,
+                canvas_area=canvas_area,
+            ):
                 continue
 
             simplified = _simplify(contour, epsilon_ratio)
@@ -138,6 +183,8 @@ def extract_polygons(
                     hole_contour,
                     hole_area,
                     hole_floor,
+                    color=color,
+                    canvas_area=canvas_area,
                 ):
                     hole_approx = _simplify(hole_contour, epsilon_ratio)
                     if hole_approx is not None:
