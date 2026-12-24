@@ -12,6 +12,10 @@ from picgen.vectorize.quantize import RGB
 
 Ring: TypeAlias = tuple[tuple[int, int], ...]
 
+_DEFAULT_MIN_AREA_RATIO = 0.00055
+_MIN_BBOX_SIDE = 3
+_MIN_SPECKLE_SIDE = 5
+
 
 @dataclass(frozen=True)
 class Polygon:
@@ -44,10 +48,31 @@ def _simplify(contour: np.ndarray, epsilon_ratio: float) -> np.ndarray | None:
 
 
 def _denoise_mask(mask: np.ndarray) -> np.ndarray:
+    """Drop isolated speckles, then close pinholes along subject edges."""
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=1)
-    opened = cv2.morphologyEx(closed, cv2.MORPH_OPEN, kernel, iterations=1)
-    return opened
+    opened = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
+    closed = cv2.morphologyEx(opened, cv2.MORPH_CLOSE, kernel, iterations=1)
+    return closed
+
+
+def _is_negligible_contour(
+    contour: np.ndarray,
+    area: float,
+    area_floor: float,
+) -> bool:
+    """Return True for speckles that waste bytes and vanish under preprocessing."""
+    if area < area_floor:
+        return True
+    _x, _y, width, height = cv2.boundingRect(contour)
+    if width < _MIN_BBOX_SIDE or height < _MIN_BBOX_SIDE:
+        return True
+    if max(width, height) < _MIN_SPECKLE_SIDE and area < area_floor * 2.0:
+        return True
+    bbox_area = float(max(1, width * height))
+    solidity = area / bbox_area
+    if solidity < 0.12 and area < area_floor * 3.0:
+        return True
+    return False
 
 
 def extract_polygons(
@@ -70,8 +95,8 @@ def extract_polygons(
 
     height, width = labels.shape
     canvas_area = float(height * width)
-    area_floor = canvas_area * 0.00035 if min_area is None else float(min_area)
-    hole_floor = max(4.0, area_floor * 0.5)
+    area_floor = canvas_area * _DEFAULT_MIN_AREA_RATIO if min_area is None else float(min_area)
+    hole_floor = max(8.0, area_floor * 0.6)
 
     polygons: list[Polygon] = []
     for color_index, color in enumerate(palette):
@@ -92,7 +117,7 @@ def extract_polygons(
                 continue
 
             area = float(cv2.contourArea(contour))
-            if area < area_floor:
+            if _is_negligible_contour(contour, area, area_floor):
                 continue
 
             simplified = _simplify(contour, epsilon_ratio)
@@ -109,7 +134,11 @@ def extract_polygons(
             while child != -1:
                 hole_contour = contours[child]
                 hole_area = float(cv2.contourArea(hole_contour))
-                if hole_area >= hole_floor:
+                if hole_area >= hole_floor and not _is_negligible_contour(
+                    hole_contour,
+                    hole_area,
+                    hole_floor,
+                ):
                     hole_approx = _simplify(hole_contour, epsilon_ratio)
                     if hole_approx is not None:
                         hole_ring = _ring_from_contour(hole_approx)
