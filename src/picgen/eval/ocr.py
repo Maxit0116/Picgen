@@ -13,6 +13,7 @@ from PIL import Image
 
 from picgen.eval.paligemma_loader import PALIGEMMA_CACHE as _OCR_CACHE
 from picgen.eval.paligemma_loader import load_paligemma, prepare_model_inputs, release_paligemma, unload_paligemma
+from picgen.eval.paligemma_mount import discover_paligemma_under
 from picgen.runtime.offline import candidate_weight_roots, paligemma_disabled
 
 LOGGER = logging.getLogger("picgen.eval.ocr")
@@ -23,6 +24,9 @@ PALIGEMMA_DIR_NAMES = (
     "paligemma2",
     "paligemma",
     "google/paligemma-2/transformers/paligemma2-10b-mix-448",
+    "google/paligemma-2/transformers/paligemma2-10b-mix-448/1",
+    "paligemma-2/transformers/paligemma2-10b-mix-448/1",
+    "models/google/paligemma-2/transformers/paligemma2-10b-mix-448/1",
 )
 
 
@@ -65,6 +69,9 @@ def find_paligemma_dir(weights_dir: str | Path | None = None) -> Path | None:
             for child in root.iterdir():
                 if child.is_dir() and "paligemma" in child.name.lower() and _looks_like_vlm_dir(child):
                     return child
+        nested = discover_paligemma_under(root)
+        if nested is not None:
+            return nested
     return None
 
 
