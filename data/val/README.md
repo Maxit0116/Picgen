@@ -8,7 +8,13 @@ Self-built descriptions and proxy VQA items for local evaluation. Official Kaggl
 |------|------|
 | `descriptions.csv` | 80 validation descriptions |
 | `questions.csv` | 4 proxy VQA rows per validation id |
+| `train.csv` | 30-prompt official-schema holdout (`id,description,category`) |
+| `train_questions.csv` | 4 VQA rows per `train.csv` id |
+| `kaggle_holdout/train.csv` | Same 30 prompts, paired with sibling questions for eval |
+| `kaggle_holdout/questions.csv` | Official-schema VQA for the 30-prompt holdout |
 | `../train/descriptions.csv` | 60 extra training descriptions |
+
+`questions.csv` stays aligned with the 80-row `descriptions.csv` set used by `scripts/build_valset.py` and the existing validation evaluator. The 30-prompt holdout uses `train.csv` plus `train_questions.csv` (and the `kaggle_holdout/` pair) so official-schema generalization checks do not collide with that 80-row file.
 
 Regenerate or check the CSVs with:
 
@@ -45,3 +51,21 @@ Columns: `id,question,choices,answer`
 ## Leakage
 
 Validation descriptions are held out from both the official 15-row train file and `data/train/descriptions.csv`. Do not train on validation descriptions.
+
+## Official-schema 30-prompt holdout
+
+`train.csv` matches `data/official/train.csv` columns: `id,description,category`.
+
+- 30 rows, balanced as 10 landscapes, 10 abstract, and 10 fashion.
+- Ids are 6-character hex strings and do not overlap official ids.
+- Descriptions do not repeat official, 80-row validation, or extra train text.
+
+`train_questions.csv` and `kaggle_holdout/questions.csv` match `data/official/questions.csv` columns: `id,question,choices,answer`. Each holdout id has exactly 4 questions. Yes/no choices follow the official `["no", "yes"]` order.
+
+Evaluate the holdout with:
+
+```bash
+python scripts/eval.py \
+  --descriptions data/val/kaggle_holdout/train.csv \
+  --questions data/val/kaggle_holdout/questions.csv
+```
