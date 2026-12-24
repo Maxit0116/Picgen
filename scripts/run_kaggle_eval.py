@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gc
 import json
 import os
 import sys
@@ -30,7 +31,8 @@ if str(SRC) not in sys.path:
 from picgen.eval.score import load_descriptions, score_results_dir
 from picgen.eval.vqa import load_questions, resolve_questions_path
 from picgen.generate.diffusion import find_local_model_dir
-from picgen.model import DEFAULT_DIFFUSION_CANDIDATES, Model
+from picgen.eval.paligemma_loader import load_paligemma, release_paligemma
+from picgen.model import DEFAULT_DIFFUSION_CANDIDATES, Model, release_accelerator_memory
 from picgen.runtime.offline import enable_offline_mode
 from picgen.svg.fallback import DEFAULT_SVG
 from picgen.svg.render import svg_to_png
@@ -45,6 +47,11 @@ DATASETS = {
         "label": "Validation 80",
         "descriptions": ("data", "val", "descriptions.csv"),
         "questions": ("data", "val", "questions.csv"),
+    },
+    "holdout": {
+        "label": "Holdout 30",
+        "descriptions": ("data", "val", "kaggle_holdout", "train.csv"),
+        "questions": ("data", "val", "kaggle_holdout", "questions.csv"),
     },
 }
 
@@ -84,7 +91,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--datasets",
         default="official,val",
-        help="Comma-separated dataset names: official,val",
+        help="Comma-separated dataset names: official,val,holdout",
+    )
+    parser.add_argument(
+        "--dataset",
+        default=None,
+        help="Single dataset alias: official, val, or holdout. Overrides --datasets when set.",
     )
     parser.add_argument(
         "--systems",
@@ -112,9 +124,42 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Enable switchable metric optimization on diffusion candidates",
     )
     parser.add_argument(
+        "--metric-opt-raster-enhance",
+        action="store_true",
+        help="Enable metric_opt raster enhancement before vectorize (requires --metric-opt)",
+    )
+    parser.add_argument(
         "--preprocess",
         action="store_true",
         help="Score with official-style image preprocessing",
+    )
+    parser.add_argument(
+        "--preprocess-aware-rerank",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Score rerank candidates with official preprocess (default: on)",
+    )
+    parser.add_argument(
+        "--dual-vectorizer",
+        action="store_true",
+        help="Score both OpenCV and vtracer SVGs for each raster candidate",
+    )
+    parser.add_argument(
+        "--hybrid-llm-svg",
+        action="store_true",
+        help="Pool an offline LLM/geometric SVG with diffusion candidates when routing matches",
+    )
+    parser.add_argument("--aesthetic-weight", type=float, default=None)
+    parser.add_argument("--alignment-weight", type=float, default=None)
+    parser.add_argument("--ocr-weight", type=float, default=None)
+    parser.add_argument("--time-budget-s", type=float, default=None)
+    parser.add_argument("--early-stop-score", type=float, default=None)
+    parser.add_argument("--steps", type=int, default=None, help="Override diffusion inference steps")
+    parser.add_argument(
+        "--guidance-scale",
+        type=float,
+        default=None,
+        help="Override diffusion guidance scale",
     )
     parser.add_argument("--weights-dir", default=None, help="Local weights root (PICGEN_WEIGHTS)")
     parser.add_argument("--output", default=None, help="Directory for the Markdown/JSON report")
@@ -135,6 +180,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--questions",
         default=None,
         help="Override questions CSV used with --descriptions",
+    )
+    parser.add_argument(
+        "--train-csv",
+        default=None,
+        help="Alias for --descriptions, including data/val/kaggle_holdout/train.csv",
+    )
+    parser.add_argument(
+        "--questions-csv",
+        default=None,
+        help="Alias for --questions, including data/val/kaggle_holdout/questions.csv",
     )
     parser.add_argument(
         "--dry-run",
@@ -160,6 +215,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--skip-generate",
         action="store_true",
         help="Reuse SVG files already written under the output work directory",
+    )
+    parser.add_argument(
+        "--skip-score",
+        action="store_true",
+        help="Generate SVGs only and skip PaliGemma / CLIP scoring",
+    )
+    parser.add_argument(
+        "--results-from",
+        default=None,
+        help="Directory of previously generated SVGs to score (implies --skip-generate)",
     )
     return parser.parse_args(argv)
 
@@ -414,6 +479,61 @@ def write_subset_csv(rows: list[dict[str, str]], destination: Path) -> Path:
     return destination
 
 
+def release_generation_memory(model: Model | None = None) -> None:
+    """Release a generation model and cached accelerator memory."""
+    if model is not None:
+        releaser = getattr(model, "release", None) or getattr(model, "unload", None)
+        if callable(releaser):
+            try:
+                releaser()
+            except Exception:
+                pass
+    gc.collect()
+    release_accelerator_memory()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def release_scoring_memory() -> None:
+    """Drop the shared PaliGemma bundle after VQA / OCR scoring."""
+    try:
+        release_paligemma()
+    except Exception:
+        pass
+    try:
+        from picgen.eval import aesthetic
+
+        cache = getattr(aesthetic, "_MODEL_CACHE", None)
+        if isinstance(cache, dict):
+            cache.clear()
+    except Exception:
+        pass
+    gc.collect()
+    release_accelerator_memory()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _item_fell_back(svg: str, raised: bool, model: Model | None = None) -> bool:
+    if raised:
+        return True
+    if svg == DEFAULT_SVG:
+        return True
+    if model is not None and bool(getattr(model, "last_fallback", False)):
+        return True
+    return False
+
+
 def generate_default_svg(rows: list[dict[str, str]], output_dir: Path) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     items: list[dict[str, Any]] = []
@@ -427,9 +547,11 @@ def generate_default_svg(rows: list[dict[str, str]], output_dir: Path) -> dict[s
             {
                 "id": row["id"],
                 "description": row["description"],
+                "category": row.get("category") or "",
                 "svg_path": str(svg_path),
                 "bytes": len(DEFAULT_SVG.encode("utf-8")),
                 "elapsed_seconds": round(elapsed, 6),
+                "fallback": False,
             }
         )
     summary = _generation_summary("default_svg", items, time.perf_counter() - started)
@@ -452,57 +574,88 @@ def generate_system_svg(
         "seed": args.seed,
         "candidates": args.candidates,
         "vectorizer": args.vectorizer,
+        "preprocess_aware_rerank": bool(getattr(args, "preprocess_aware_rerank", True)),
+        "dual_vectorizer": bool(getattr(args, "dual_vectorizer", False)),
+        "hybrid_llm_svg": bool(getattr(args, "hybrid_llm_svg", False)),
+        "metric_opt_raster_enhance": bool(getattr(args, "metric_opt_raster_enhance", False)),
     }
-    if system == "template":
-        model = Model(backend="template", **model_kwargs)
-    else:
-        snapshot = find_named_snapshot(weights_dir, system)
-        if snapshot is None:
-            raise FileNotFoundError(f"Diffusion snapshot for {system} not found under {weights_dir}")
-        model_kwargs["weights_dir"] = str(snapshot)
-        if args.ocr_guard:
-            model_kwargs["ocr_guard"] = True
-        if args.metric_opt:
-            model_kwargs["metric_opt"] = True
-        model = Model(backend="diffusion", **model_kwargs)
+    if getattr(args, "aesthetic_weight", None) is not None:
+        model_kwargs["aesthetic_weight"] = args.aesthetic_weight
+    if getattr(args, "alignment_weight", None) is not None:
+        model_kwargs["alignment_weight"] = args.alignment_weight
+    if getattr(args, "ocr_weight", None) is not None:
+        model_kwargs["ocr_weight"] = args.ocr_weight
+    if getattr(args, "time_budget_s", None) is not None:
+        model_kwargs["time_budget_s"] = args.time_budget_s
+    if getattr(args, "early_stop_score", None) is not None:
+        model_kwargs["early_stop_score"] = args.early_stop_score
+    if getattr(args, "steps", None) is not None:
+        model_kwargs["steps"] = args.steps
+    if getattr(args, "guidance_scale", None) is not None:
+        model_kwargs["guidance_scale"] = args.guidance_scale
+    model: Model | None = None
+    try:
+        if system == "template":
+            model = Model(backend="template", **model_kwargs)
+        else:
+            snapshot = find_named_snapshot(weights_dir, system)
+            if snapshot is None:
+                raise FileNotFoundError(f"Diffusion snapshot for {system} not found under {weights_dir}")
+            model_kwargs["weights_dir"] = str(snapshot)
+            if args.ocr_guard:
+                model_kwargs["ocr_guard"] = True
+            if args.metric_opt or args.metric_opt_raster_enhance:
+                model_kwargs["metric_opt"] = True
+            model = Model(backend="diffusion", **model_kwargs)
 
-    items: list[dict[str, Any]] = []
-    started = time.perf_counter()
-    for row in rows:
-        item_started = time.perf_counter()
-        item_questions = questions_by_id.get(row["id"]) or questions_by_id.get("") or None
-        svg = model.predict(row["description"], questions=item_questions)
-        elapsed = time.perf_counter() - item_started
-        svg_path = output_dir / f"{row['id']}.svg"
-        png_path = output_dir / f"{row['id']}.png"
-        svg_path.write_text(svg, encoding="utf-8")
-        try:
-            svg_to_png(svg, output_path=png_path)
-        except Exception:
-            pass
-        items.append(
-            {
-                "id": row["id"],
-                "description": row["description"],
-                "svg_path": str(svg_path),
-                "bytes": len(svg.encode("utf-8")),
-                "elapsed_seconds": round(elapsed, 6),
-            }
-        )
-    summary = _generation_summary(system, items, time.perf_counter() - started)
-    summary["resolved_backend"] = model.backend_name
-    (output_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    return summary
+        items: list[dict[str, Any]] = []
+        started = time.perf_counter()
+        for row in rows:
+            item_started = time.perf_counter()
+            item_questions = questions_by_id.get(row["id"]) or questions_by_id.get("") or None
+            raised = False
+            try:
+                svg = model.predict(row["description"], questions=item_questions)
+            except Exception:
+                raised = True
+                svg = DEFAULT_SVG
+            elapsed = time.perf_counter() - item_started
+            svg_path = output_dir / f"{row['id']}.svg"
+            png_path = output_dir / f"{row['id']}.png"
+            svg_path.write_text(svg, encoding="utf-8")
+            try:
+                svg_to_png(svg, output_path=png_path)
+            except Exception:
+                pass
+            items.append(
+                {
+                    "id": row["id"],
+                    "description": row["description"],
+                    "category": row.get("category") or "",
+                    "svg_path": str(svg_path),
+                    "bytes": len(svg.encode("utf-8")),
+                    "elapsed_seconds": round(elapsed, 6),
+                    "fallback": _item_fell_back(svg, raised, model),
+                }
+            )
+        summary = _generation_summary(system, items, time.perf_counter() - started)
+        summary["resolved_backend"] = model.backend_name
+        (output_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        return summary
+    finally:
+        release_generation_memory(model)
 
 
 def _generation_summary(name: str, items: list[dict[str, Any]], total_seconds: float) -> dict[str, Any]:
     elapsed = [float(item["elapsed_seconds"]) for item in items]
+    fallback_count = sum(1 for item in items if item.get("fallback"))
     return {
         "system": name,
         "count": len(items),
         "total_elapsed_seconds": round(total_seconds, 6),
         "mean_elapsed_seconds": round(sum(elapsed) / len(elapsed), 6) if elapsed else None,
         "max_elapsed_seconds": round(max(elapsed), 6) if elapsed else None,
+        "fallback_count": fallback_count,
         "items": items,
     }
 
@@ -551,6 +704,7 @@ def overall_table(systems: dict[str, dict[str, Any]]) -> str:
         "system",
         "count",
         "fail",
+        "fallback",
         "mean_final",
         "mean_vqa",
         "mean_aesthetic",
@@ -560,13 +714,14 @@ def overall_table(systems: dict[str, dict[str, Any]]) -> str:
     )
     rows: list[tuple[str, ...]] = []
     for name, payload in systems.items():
-        metrics = payload["metrics"]
-        generation = payload["generation"]
+        metrics = payload.get("metrics") or {}
+        generation = payload.get("generation") or {}
         rows.append(
             (
                 name,
-                str(metrics.get("count", 0)),
+                str(metrics.get("count", generation.get("count", 0))),
                 str(metrics.get("fail_count", 0)),
+                str(payload.get("fallback_count", generation.get("fallback_count", 0))),
                 _format_score(metrics.get("mean_final")),
                 _format_score(metrics.get("mean_vqa")),
                 _format_score(metrics.get("mean_aesthetic")),
@@ -619,7 +774,11 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Candidates: `{report.get('candidates')}`",
         f"- OCR guard: `{'on' if report.get('ocr_guard') else 'off'}`",
         f"- Metric opt: `{'on' if report.get('metric_opt') else 'off'}`",
+        f"- Metric opt raster enhance: `{'on' if report.get('metric_opt_raster_enhance') else 'off'}`",
         f"- Preprocess: `{'on' if report.get('preprocess') else 'off'}`",
+        f"- Preprocess-aware rerank: `{'on' if report.get('preprocess_aware_rerank', True) else 'off'}`",
+        f"- Dual vectorizer: `{'on' if report.get('dual_vectorizer') else 'off'}`",
+        f"- Hybrid LLM SVG: `{'on' if report.get('hybrid_llm_svg') else 'off'}`",
         f"- Weights: `{report.get('weights_dir')}`",
         f"- Limit per dataset: `{report['limit'] if report.get('limit') is not None else 'none'}`",
         "",
@@ -670,10 +829,13 @@ def render_markdown(report: dict[str, Any]) -> str:
                 "category",
                 "count",
                 "fail",
+                "fallback",
                 "mean_final",
-                "mean_vqa",
+                "mean_vqa_adj",
                 "mean_aesthetic",
                 "mean_ocr_pen",
+                "mean_svg_bytes",
+                "mean_gen_s",
             )
             rows = []
             ordered = [name for name in CATEGORY_ORDER if name in by_category]
@@ -685,10 +847,13 @@ def render_markdown(report: dict[str, Any]) -> str:
                         str(category),
                         str(stats.get("count", 0)),
                         str(stats.get("fail_count", 0)),
+                        str(stats.get("fallback_count", 0)),
                         _format_score(stats.get("mean_final")),
-                        _format_score(stats.get("mean_vqa")),
+                        _format_score(stats.get("mean_vqa_adj", stats.get("mean_vqa_adjusted"))),
                         _format_score(stats.get("mean_aesthetic")),
-                        _format_score(stats.get("mean_ocr_penalty")),
+                        _format_score(stats.get("mean_ocr_pen", stats.get("mean_ocr_penalty"))),
+                        _format_score(stats.get("mean_svg_bytes")),
+                        _format_score(stats.get("mean_gen_s")),
                     )
                 )
             lines.extend(
@@ -699,6 +864,40 @@ def render_markdown(report: dict[str, Any]) -> str:
                     "",
                 ]
             )
+            bottom = payload.get("bottom5") or payload.get("worst5") or []
+            if bottom:
+                worst_headers = (
+                    "id",
+                    "category",
+                    "final",
+                    "vqa_adj",
+                    "aesthetic",
+                    "ocr_pen",
+                    "svg_bytes",
+                    "description",
+                )
+                worst_rows = []
+                for item in bottom:
+                    worst_rows.append(
+                        (
+                            str(item.get("id") or ""),
+                            str(item.get("category") or ""),
+                            _format_score(item.get("final")),
+                            _format_score(item.get("vqa_adj", item.get("vqa_adjusted"))),
+                            _format_score(item.get("aesthetic")),
+                            _format_score(item.get("ocr_pen", item.get("ocr_penalty"))),
+                            str(item.get("svg_bytes") if item.get("svg_bytes") is not None else "-"),
+                            str(item.get("description") or "").replace("|", "/"),
+                        )
+                    )
+                lines.extend(
+                    [
+                        f"#### {system_name} lowest-scoring prompts",
+                        "",
+                        _markdown_table(worst_headers, worst_rows),
+                        "",
+                    ]
+                )
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -706,9 +905,11 @@ def resolve_run_datasets(
     args: argparse.Namespace,
     repo_root: Path,
 ) -> list[dict[str, Any]]:
-    if args.descriptions:
-        descriptions = Path(args.descriptions).expanduser().resolve()
-        questions = Path(args.questions).expanduser().resolve() if args.questions else None
+    descriptions_override = args.descriptions or getattr(args, "train_csv", None)
+    questions_override = args.questions or getattr(args, "questions_csv", None)
+    if descriptions_override:
+        descriptions = Path(descriptions_override).expanduser().resolve()
+        questions = Path(questions_override).expanduser().resolve() if questions_override else None
         return [
             {
                 "name": "custom",
@@ -718,7 +919,8 @@ def resolve_run_datasets(
             }
         ]
 
-    names = parse_csv_names(args.datasets, DATASETS, "dataset")
+    dataset_names = getattr(args, "dataset", None) or args.datasets
+    names = parse_csv_names(dataset_names, DATASETS, "dataset")
     resolved: list[dict[str, Any]] = []
     for name in names:
         spec = DATASETS[name]
@@ -751,6 +953,122 @@ def apply_smoke_defaults(args: argparse.Namespace) -> None:
     args.require_cuda = False
 
 
+def resolve_generated_dir(
+    output_dir: Path,
+    dataset_name: str,
+    system: str,
+    results_from: str | None,
+) -> Path:
+    candidates: list[Path] = []
+    if results_from:
+        root = Path(results_from).expanduser().resolve()
+        candidates.extend(
+            [
+                root / dataset_name / system,
+                root / system,
+                root,
+            ]
+        )
+    candidates.append(output_dir / dataset_name / system)
+    for candidate in candidates:
+        if (candidate / "summary.json").is_file() or any(candidate.glob("*.svg")):
+            return candidate
+    return output_dir / dataset_name / system
+
+
+def _mean(values: list[float]) -> float | None:
+    if not values:
+        return None
+    return round(sum(values) / len(values), 6)
+
+
+def enrich_category_breakdown(
+    metrics: dict[str, Any],
+    details: list[dict[str, Any]],
+    generation: dict[str, Any],
+) -> dict[str, Any]:
+    """Add Round 2 category fields without dropping the existing score schema."""
+    by_category = dict(metrics.get("by_category") or {})
+    generation_items = {
+        str(item.get("id")): item
+        for item in (generation.get("items") or [])
+        if isinstance(item, dict) and item.get("id") is not None
+    }
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in details:
+        category = str(item.get("category") or "").strip() or "uncategorized"
+        grouped.setdefault(category, []).append(item)
+
+    enriched: dict[str, Any] = {}
+    categories = list(CATEGORY_ORDER) + [name for name in grouped if name not in CATEGORY_ORDER]
+    categories.extend(name for name in by_category if name not in categories)
+    for category in categories:
+        stats = dict(by_category.get(category) or {})
+        items = grouped.get(category) or []
+        if not stats and not items:
+            continue
+        svg_bytes: list[float] = []
+        gen_seconds: list[float] = []
+        fallback_count = 0
+        for item in items:
+            item_id = str(item.get("id") or "")
+            generated = generation_items.get(item_id) or {}
+            raw_bytes = item.get("svg_bytes", generated.get("bytes"))
+            if isinstance(raw_bytes, (int, float)):
+                svg_bytes.append(float(raw_bytes))
+            elapsed = item.get("elapsed_seconds", generated.get("elapsed_seconds"))
+            if isinstance(elapsed, (int, float)):
+                gen_seconds.append(float(elapsed))
+            if generated.get("fallback"):
+                fallback_count += 1
+        stats.setdefault("count", len(items))
+        stats.setdefault("fail_count", 0)
+        stats.setdefault("mean_final", 0.0)
+        stats["mean_vqa_adj"] = stats.get("mean_vqa_adjusted", stats.get("mean_vqa_adj"))
+        stats["mean_ocr_pen"] = stats.get("mean_ocr_penalty", stats.get("mean_ocr_pen"))
+        stats["mean_svg_bytes"] = _mean(svg_bytes)
+        stats["mean_gen_s"] = _mean(gen_seconds)
+        stats["fallback_count"] = fallback_count
+        enriched[category] = stats
+    metrics = dict(metrics)
+    metrics["by_category"] = enriched
+    return metrics
+
+
+def bottom_scoring_prompts(details: list[dict[str, Any]], limit: int = 5) -> list[dict[str, Any]]:
+    ranked = sorted(
+        details,
+        key=lambda item: (
+            float(item.get("final") or 0.0),
+            str(item.get("id") or ""),
+        ),
+    )
+    worst: list[dict[str, Any]] = []
+    for item in ranked[: max(0, int(limit))]:
+        worst.append(
+            {
+                "id": item.get("id"),
+                "category": item.get("category") or "",
+                "final": item.get("final"),
+                "vqa_adj": item.get("vqa_adjusted", item.get("vqa_adj")),
+                "aesthetic": item.get("aesthetic"),
+                "ocr_pen": item.get("ocr_penalty", item.get("ocr_pen")),
+                "svg_bytes": item.get("svg_bytes"),
+                "description": item.get("description") or "",
+            }
+        )
+    return worst
+
+
+def generation_fallback_count(generation: dict[str, Any], system: str) -> int:
+    if isinstance(generation.get("fallback_count"), int):
+        return int(generation["fallback_count"])
+    items = generation.get("items") or []
+    if system == "default_svg":
+        return 0
+    return sum(1 for item in items if isinstance(item, dict) and item.get("fallback"))
+
+
 def run_eval(args: argparse.Namespace) -> dict[str, Any]:
     enable_offline_mode()
     os.environ.setdefault("PICGEN_OFFLINE", "1")
@@ -768,7 +1086,11 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
         raise SystemExit("CUDA is required for this run but is unavailable.")
 
     requested = parse_csv_names(args.systems, DEFAULT_SYSTEMS, "system") if args.systems else list(DEFAULT_SYSTEMS)
-    systems, skipped = available_systems(weights_dir, requested)
+    skip_generate = bool(args.skip_generate or getattr(args, "results_from", None))
+    if skip_generate:
+        systems, skipped = list(requested), {}
+    else:
+        systems, skipped = available_systems(weights_dir, requested)
     if not systems:
         raise SystemExit("No runnable systems. default_svg and template should always be available.")
 
@@ -781,12 +1103,25 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
         "candidates": args.candidates,
         "ocr_guard": bool(args.ocr_guard),
         "metric_opt": bool(args.metric_opt),
+        "metric_opt_raster_enhance": bool(getattr(args, "metric_opt_raster_enhance", False)),
         "preprocess": bool(args.preprocess),
+        "preprocess_aware_rerank": bool(getattr(args, "preprocess_aware_rerank", True)),
+        "dual_vectorizer": bool(getattr(args, "dual_vectorizer", False)),
+        "hybrid_llm_svg": bool(getattr(args, "hybrid_llm_svg", False)),
+        "aesthetic_weight": getattr(args, "aesthetic_weight", None),
+        "alignment_weight": getattr(args, "alignment_weight", None),
+        "ocr_weight": getattr(args, "ocr_weight", None),
+        "time_budget_s": getattr(args, "time_budget_s", None),
+        "early_stop_score": getattr(args, "early_stop_score", None),
+        "steps": getattr(args, "steps", None),
+        "guidance_scale": getattr(args, "guidance_scale", None),
         "weights_dir": str(weights_dir),
         "output_dir": str(output_dir),
         "limit": args.limit,
         "smoke": bool(args.smoke),
         "dry_run": bool(args.dry_run),
+        "skip_generate": bool(args.skip_generate or getattr(args, "results_from", None)),
+        "skip_score": bool(getattr(args, "skip_score", False)),
         "gpu": gpu,
         "repo_root": str(repo_root),
         "kaggle": is_kaggle(),
@@ -819,6 +1154,7 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
         print(f"Dry run wrote {json_path}")
         return report
 
+    skip_score = bool(getattr(args, "skip_score", False))
     merged_sources: dict[str, set[str]] = {"vqa": set(), "ocr": set(), "aesthetic": set()}
     for dataset in datasets:
         rows = load_descriptions(dataset["descriptions"])
@@ -829,24 +1165,71 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
         resolved_questions = resolve_questions_path(questions_path, dataset["descriptions"])
         questions_by_id = load_questions(resolved_questions) if resolved_questions else {}
 
-        systems_payload: dict[str, Any] = {}
+        generated: dict[str, dict[str, Any]] = {}
         for system in systems:
-            results_dir = output_dir / dataset["name"] / system
-            if args.skip_generate and (results_dir / "summary.json").exists():
-                generation = json.loads((results_dir / "summary.json").read_text(encoding="utf-8"))
+            results_dir = resolve_generated_dir(
+                output_dir,
+                dataset["name"],
+                system,
+                getattr(args, "results_from", None),
+            )
+            if skip_generate and (
+                (results_dir / "summary.json").exists() or any(results_dir.glob("*.svg"))
+            ):
+                if (results_dir / "summary.json").exists():
+                    generation = json.loads((results_dir / "summary.json").read_text(encoding="utf-8"))
+                else:
+                    generation = _generation_summary(system, [], 0.0)
             elif system == "default_svg":
-                generation = generate_default_svg(rows, results_dir)
+                generation = generate_default_svg(rows, output_dir / dataset["name"] / system)
+                results_dir = output_dir / dataset["name"] / system
             else:
                 generation = generate_system_svg(
                     rows,
-                    results_dir,
+                    output_dir / dataset["name"] / system,
                     system=system,
                     args=args,
                     weights_dir=weights_dir,
                     questions_by_id=questions_by_id,
                 )
-            metrics = compact_metrics(
-                score_results_dir(
+                results_dir = output_dir / dataset["name"] / system
+            generated[system] = {"generation": generation, "results_dir": results_dir}
+            release_generation_memory()
+
+        # Drop generation models before loading PaliGemma 2 10B + CLIP.
+        release_generation_memory()
+
+        systems_payload: dict[str, Any] = {}
+        if not skip_score:
+            # Touch the shared loader so OCR and VQA reuse one GPU-aware instance.
+            load_paligemma(str(weights_dir))
+        try:
+            for system in systems:
+                generation = generated[system]["generation"]
+                results_dir = generated[system]["results_dir"]
+                fallback_count = generation_fallback_count(generation, system)
+                payload: dict[str, Any] = {
+                    "generation": {
+                        key: generation.get(key)
+                        for key in (
+                            "system",
+                            "count",
+                            "total_elapsed_seconds",
+                            "mean_elapsed_seconds",
+                            "max_elapsed_seconds",
+                            "resolved_backend",
+                            "fallback_count",
+                        )
+                    },
+                    "fallback_count": fallback_count,
+                    "metrics": {},
+                    "bottom5": [],
+                    "worst5": [],
+                }
+                if skip_score:
+                    systems_payload[system] = payload
+                    continue
+                scored = score_results_dir(
                     results_dir=results_dir,
                     descriptions_csv=subset_csv,
                     questions_path=resolved_questions,
@@ -854,26 +1237,21 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
                     weights_dir=str(weights_dir),
                     apply_preprocess=bool(args.preprocess),
                 )
-            )
-            systems_payload[system] = {
-                "generation": {
-                    key: generation.get(key)
-                    for key in (
-                        "system",
-                        "count",
-                        "total_elapsed_seconds",
-                        "mean_elapsed_seconds",
-                        "max_elapsed_seconds",
-                        "resolved_backend",
-                    )
-                },
-                "metrics": metrics,
-            }
-            sources = metrics.get("score_sources") or {}
-            for key in merged_sources:
-                for value in sources.get(key) or []:
-                    if value:
-                        merged_sources[key].add(str(value))
+                details = list(scored.get("items") or [])
+                metrics = enrich_category_breakdown(compact_metrics(scored), details, generation)
+                worst = bottom_scoring_prompts(details, limit=5)
+                payload["metrics"] = metrics
+                payload["bottom5"] = worst
+                payload["worst5"] = worst
+                systems_payload[system] = payload
+                sources = metrics.get("score_sources") or {}
+                for key in merged_sources:
+                    for value in sources.get(key) or []:
+                        if value:
+                            merged_sources[key].add(str(value))
+        finally:
+            if not skip_score:
+                release_scoring_memory()
 
         report["datasets"][dataset["name"]] = {
             "label": dataset["label"],
@@ -882,10 +1260,16 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
             "count": len(rows),
             "systems": systems_payload,
             "score_sources": collect_score_sources(systems_payload),
+            "fallback_count": sum(
+                int((payload or {}).get("fallback_count") or 0) for payload in systems_payload.values()
+            ),
         }
 
     report["score_sources"] = {key: sorted(values) for key, values in merged_sources.items()}
-    report["real_scores"] = real_scores_ok(report["score_sources"])
+    report["real_scores"] = real_scores_ok(report["score_sources"]) if not skip_score else False
+    report["fallback_count"] = sum(
+        int((dataset or {}).get("fallback_count") or 0) for dataset in (report.get("datasets") or {}).values()
+    )
 
     markdown_path = output_dir / "kaggle_eval_report.md"
     json_path = output_dir / "kaggle_eval_report.json"

@@ -30,6 +30,8 @@ BUNDLE_ENTRIES = (
     "notebooks/submission.ipynb",
     "pyproject.toml",
     "data/official",
+    "data/val/kaggle_holdout/train.csv",
+    "data/val/kaggle_holdout/questions.csv",
 )
 
 IGNORE_DIR_NAMES = {
@@ -124,6 +126,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Run checks against an existing bundle directory without copying",
     )
+    parser.add_argument(
+        "--include-weights",
+        action="store_true",
+        help="Copy local weights into the bundle. Off by default so the code bundle stays lightweight.",
+    )
     return parser.parse_args(argv)
 
 
@@ -170,6 +177,7 @@ def write_manifest(bundle_dir: Path, files: list[str], repo_root: Path) -> Path:
             "submission_notebook": "notebooks/submission.ipynb",
             "eval_notebook": "notebooks/kaggle_full_eval.ipynb",
             "official_data": "data/official",
+            "holdout_data": "data/val/kaggle_holdout",
             "scripts": "scripts",
         },
         "offline": {
@@ -631,6 +639,14 @@ def build_bundle(args: argparse.Namespace) -> dict[str, Any]:
         eval_notebook = repo_root / "notebooks" / "kaggle_full_eval.ipynb"
         if eval_notebook.is_file():
             files.extend(copy_entry(repo_root, "notebooks/kaggle_full_eval.ipynb", bundle_dir))
+        if getattr(args, "include_weights", False) and weights_dir.exists():
+            target = bundle_dir / "weights"
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(weights_dir, target, ignore=_ignore_copy)
+            for path in sorted(target.rglob("*")):
+                if path.is_file():
+                    files.append(str(path.relative_to(bundle_dir)))
 
     manifest_path = write_manifest(bundle_dir, files, repo_root)
     metadata_path = write_dataset_metadata(bundle_dir)
