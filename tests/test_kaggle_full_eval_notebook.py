@@ -1,0 +1,62 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+NOTEBOOK = ROOT / "notebooks" / "kaggle_full_eval.ipynb"
+
+
+def _notebook_text() -> str:
+    payload = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
+    assert payload["nbformat"] == 4
+    chunks = []
+    for cell in payload["cells"]:
+        source = cell.get("source") or ""
+        chunks.append("".join(source) if isinstance(source, list) else str(source))
+    return "\n".join(chunks)
+
+
+def test_kaggle_full_eval_notebook_is_valid_json():
+    payload = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
+    assert payload["nbformat"] == 4
+    assert payload["cells"]
+    for cell in payload["cells"]:
+        assert cell["cell_type"] in {"markdown", "code"}
+        assert "source" in cell
+
+
+def test_kaggle_full_eval_notebook_bootstraps_tmp_weights_and_retries():
+    text = _notebook_text()
+    assert 'WEIGHTS_DIR = Path("/tmp/weights")' in text
+    assert "/kaggle/working/weights" in text
+    assert "25" in text
+    assert "vtracer" in text
+    assert "download_weights.py" in text
+    assert "--verify-only" in text
+    assert "DOWNLOAD_ATTEMPTS = 3" in text
+    assert "sd-turbo" in text
+    assert "sdxl-turbo" in text
+    assert "ssd-1b" in text
+    assert "clip" in text
+    assert "aesthetic" in text
+    assert "/kaggle/input/paligemma-2/transformers/paligemma2-10b-mix-448/1" in text
+    assert "paligemma2-10b-mix-448" in text
+    assert "symlink_to" in text
+    assert "PICGEN_OFFLINE" in text
+    assert "PICGEN_WEIGHTS" in text
+    assert "run_kaggle_eval.py" in text
+    assert "--require-real-scores" in text
+    assert "CUDA" in text
+
+
+def test_kaggle_full_eval_notebook_records_failed_configs_and_skips_submission():
+    text = _notebook_text()
+    assert "try:" in text
+    assert "FAILED" in text
+    assert "except Exception" in text
+    assert "submission.csv" in text
+    assert "competition submission: disabled" in text
+    lowered = text.lower()
+    assert "kaggle competitions submit" not in lowered
+    assert "competitions.api" not in lowered
