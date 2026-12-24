@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import Any
+import time
+from dataclasses import replace
+from typing import Any, Iterable
 
 from picgen.eval.score import score_item
 from picgen.generate.diffusion import DiffusionBackend
@@ -12,12 +14,14 @@ from picgen.postprocess.metric_opt import (
     MetricOptConfig,
     apply_metric_opt,
     apply_ocr_rerank_weight,
+    enhance_raster_for_metrics,
     inspect_metric_opt_ocr,
 )
 from picgen.postprocess.ocr_guard import OcrGuardConfig, apply_ocr_guard, rerank_priority
 from picgen.svg.constraints import SVGConstraints
 from picgen.svg.sanitize import ensure_valid_svg
 from picgen.vectorize import image_to_svg
+from picgen.vectorize.vtracer_backend import image_to_svg_vtracer, vtracer_available
 
 LOGGER = logging.getLogger("picgen.generate.pipeline")
 
@@ -44,6 +48,64 @@ def _coerce_metric_opt(value: MetricOptConfig | bool | None) -> MetricOptConfig:
     raise TypeError("metric_opt must be MetricOptConfig, bool, or None")
 
 
+def _normalize_vectorizer_name(name: str) -> str:
+    cleaned = str(name or "").strip().lower()
+    if cleaned in {"", "auto", "opencv", "cv", "contour"}:
+        return "opencv"
+    if cleaned in {"vtracer", "tracer"}:
+        return "vtracer"
+    raise ValueError(f"Unknown vectorizer: {name}")
+
+
+def resolve_vectorizers(
+    vectorizers: Iterable[str] | None = None,
+    dual_vectorizer: bool = False,
+) -> tuple[str, ...]:
+    """Return the ordered vectorizer pool used for one raster candidate."""
+    if vectorizers is not None:
+        resolved: list[str] = []
+        for name in vectorizers:
+            normalized = _normalize_vectorizer_name(name)
+            if normalized not in resolved:
+                resolved.append(normalized)
+        if not resolved:
+            return ("opencv",)
+        return tuple(resolved)
+    if dual_vectorizer:
+        return ("opencv", "vtracer")
+    return ("opencv",)
+
+
+def combine_rerank_score(
+    metrics: dict[str, Any],
+    *,
+    aesthetic_weight: float | None = None,
+    alignment_weight: float | None = None,
+) -> float:
+    """Blend aesthetic and alignment, or keep the official ``final`` score.
+
+    When both weights are omitted, ranking stays backward compatible and uses
+    ``metrics["final"]``. Setting either weight switches to a weighted average
+    of CLIP/proxy aesthetic and VQA alignment (``vqa_adjusted`` when present).
+    """
+    final = float(metrics.get("final") or 0.0)
+    if aesthetic_weight is None and alignment_weight is None:
+        return final
+
+    aesthetic = metrics.get("aesthetic")
+    alignment = metrics.get("vqa_adjusted", metrics.get("vqa"))
+    if aesthetic is None or alignment is None:
+        return final
+
+    a_weight = 1.0 if aesthetic_weight is None else max(0.0, float(aesthetic_weight))
+    l_weight = 1.0 if alignment_weight is None else max(0.0, float(alignment_weight))
+    total = a_weight + l_weight
+    if total <= 0.0:
+        return final
+    blended = (a_weight * float(aesthetic) + l_weight * float(alignment)) / total
+    return float(blended)
+
+
 class DiffusionSvgBackend:
     """Generate candidate rasters, convert them to SVG, and keep the best score."""
 
@@ -55,12 +117,32 @@ class DiffusionSvgBackend:
         questions: list[dict[str, Any]] | None = None,
         ocr_guard: OcrGuardConfig | bool | None = None,
         metric_opt: MetricOptConfig | bool | None = None,
+        preprocess_aware_rerank: bool = True,
+        aesthetic_weight: float | None = None,
+        alignment_weight: float | None = None,
+        ocr_penalty_weight: float | None = None,
+        vectorizers: tuple[str, ...] | list[str] | None = None,
+        dual_vectorizer: bool = False,
+        early_stop_score: float | None = None,
+        time_budget_seconds: float | None = None,
+        num_candidates: int | None = None,
         **kwargs: Any,
     ) -> None:
-        self.candidates = max(1, int(candidates))
+        resolved_candidates = candidates if num_candidates is None else num_candidates
+        self.candidates = max(1, int(resolved_candidates))
         self.questions = questions
         self.ocr_guard = _coerce_ocr_guard(ocr_guard)
         self.metric_opt = _coerce_metric_opt(metric_opt)
+        self.preprocess_aware_rerank = bool(preprocess_aware_rerank)
+        self.aesthetic_weight = None if aesthetic_weight is None else float(aesthetic_weight)
+        self.alignment_weight = None if alignment_weight is None else float(alignment_weight)
+        self.ocr_penalty_weight = None if ocr_penalty_weight is None else float(ocr_penalty_weight)
+        self.dual_vectorizer = bool(dual_vectorizer)
+        self.vectorizers = resolve_vectorizers(vectorizers, dual_vectorizer=self.dual_vectorizer)
+        self.early_stop_score = None if early_stop_score is None else float(early_stop_score)
+        self.time_budget_seconds = (
+            None if time_budget_seconds is None else max(0.0, float(time_budget_seconds))
+        )
         self.diffusion = DiffusionBackend(
             weights_dir=weights_dir,
             seed=seed,
@@ -73,6 +155,7 @@ class DiffusionSvgBackend:
         self._completed: list[tuple[int, str, float]] = []
         self._constraints = SVGConstraints()
         self.last_metric_stats: list[dict[str, Any]] = []
+        self.last_rerank_stats: list[dict[str, Any]] = []
 
     def cancel_generation(self) -> None:
         """Ask an in-flight generate() to stop after the current candidate."""
@@ -92,42 +175,80 @@ class DiffusionSvgBackend:
             self._cancel.clear()
             self._reset_completed()
             self.last_metric_stats = []
+            self.last_rerank_stats = []
             best_svg = None
             best_score = -1.0
             best_index = -1
-            for index, image in self._iter_candidate_images(description):
+            started = time.perf_counter()
+            stop_reason = ""
+            for index, image in self._iter_candidate_images(description, started=started):
                 if self._cancel.is_set() and best_svg is not None:
                     LOGGER.info("generation cancelled after candidate=%s", best_index)
+                    stop_reason = "cancelled"
                     break
-                svg, score, metrics = self._process_candidate(
+                raster_best = self._process_raster_candidate(
                     index,
                     image,
                     description,
                     active_questions,
                 )
-                LOGGER.info("candidate=%s score=%.4f bytes=%s", index, score, metrics.get("svg_bytes"))
-                if self._constraints.is_valid(svg):
-                    self._record_completed(index, svg, score)
-                if score > best_score:
-                    best_score = score
-                    best_svg = svg
-                    best_index = index
+                for svg, score, metrics in raster_best:
+                    LOGGER.info(
+                        "candidate=%s vectorizer=%s score=%.4f bytes=%s preprocess=%s",
+                        index,
+                        metrics.get("vectorizer"),
+                        score,
+                        metrics.get("svg_bytes"),
+                        self.preprocess_aware_rerank,
+                    )
+                    if self._constraints.is_valid(svg):
+                        self._record_completed(index, svg, score)
+                    if score > best_score:
+                        best_score = score
+                        best_svg = svg
+                        best_index = index
                 if self._cancel.is_set():
                     LOGGER.info("generation cancelled after candidate=%s", index)
+                    stop_reason = "cancelled"
+                    break
+                if self._should_early_stop(best_score, best_svg):
+                    LOGGER.info(
+                        "early stop after candidate=%s score=%.4f threshold=%.4f",
+                        best_index,
+                        best_score,
+                        self.early_stop_score,
+                    )
+                    stop_reason = "early_stop"
+                    break
+                if self._time_budget_exhausted(started) and best_svg is not None:
+                    LOGGER.info(
+                        "time budget exhausted after candidate=%s budget=%.3fs",
+                        best_index,
+                        self.time_budget_seconds,
+                    )
+                    stop_reason = "time_budget"
                     break
             if best_svg is None:
                 raise RuntimeError("No valid SVG candidate produced")
-            LOGGER.info("selected candidate=%s score=%.4f", best_index, best_score)
+            LOGGER.info(
+                "selected candidate=%s score=%.4f stop=%s",
+                best_index,
+                best_score,
+                stop_reason or "complete",
+            )
             return best_svg
 
-    def _process_candidate(
+    def _process_raster_candidate(
         self,
         index: int,
         image: Any,
         description: str,
         questions: list[dict[str, Any]] | None,
-    ) -> tuple[str, float, dict[str, Any]]:
+    ) -> list[tuple[str, float, dict[str, Any]]]:
         working_image = image
+        if self.metric_opt.enabled and self.metric_opt.raster_enhance:
+            working_image = enhance_raster_for_metrics(working_image, self.metric_opt)
+
         guard_report: dict[str, Any] | None = None
         if self.ocr_guard is not None:
             guarded = apply_ocr_guard(working_image, self.ocr_guard)
@@ -142,28 +263,75 @@ class DiffusionSvgBackend:
                 guard_report.get("needs_resample"),
             )
 
-        svg = ensure_valid_svg(image_to_svg(working_image))
+        results: list[tuple[str, float, dict[str, Any]]] = []
+        for vectorizer in self._active_vectorizers():
+            svg, score, metrics = self._process_candidate(
+                index,
+                working_image,
+                description,
+                questions,
+                vectorizer=vectorizer,
+                guard_report=guard_report,
+            )
+            results.append((svg, score, metrics))
+        return results
+
+    def _process_candidate(
+        self,
+        index: int,
+        image: Any,
+        description: str,
+        questions: list[dict[str, Any]] | None,
+        vectorizer: str = "opencv",
+        guard_report: dict[str, Any] | None = None,
+    ) -> tuple[str, float, dict[str, Any]]:
+        working_image = image
+        if guard_report is None and self.ocr_guard is not None:
+            guarded = apply_ocr_guard(working_image, self.ocr_guard)
+            guard_report = guarded.report
+            if guarded.image is not None:
+                working_image = guarded.image
+            LOGGER.info(
+                "ocr_guard candidate=%s risk=%s chars=%s resample=%s",
+                index,
+                guard_report.get("risk"),
+                guard_report.get("detected_chars"),
+                guard_report.get("needs_resample"),
+            )
+
+        svg = ensure_valid_svg(self._vectorize(working_image, vectorizer))
         metric_stats: dict[str, Any] | None = None
         if self.metric_opt.enabled:
+            # Raster enhancement already ran before vectorize; keep SVG cleanup
+            # from applying the same pre-vectorization pass a second time.
+            svg_cfg = (
+                replace(self.metric_opt, raster_enhance=False)
+                if self.metric_opt.raster_enhance
+                else self.metric_opt
+            )
             optimized = apply_metric_opt(
                 svg,
-                self.metric_opt,
+                svg_cfg,
                 image=working_image,
                 description=description,
             )
             svg = optimized.svg
             metric_stats = optimized.stats
-            self.last_metric_stats.append({"candidate": index, **metric_stats})
+            self.last_metric_stats.append(
+                {"candidate": index, "vectorizer": vectorizer, **metric_stats}
+            )
 
-        metrics = score_item(
-            svg,
-            description=description,
-            questions=questions,
-            item_id=f"cand{index}",
+        metrics = self._score_svg(svg, description, questions, index, vectorizer)
+        score = combine_rerank_score(
+            metrics,
+            aesthetic_weight=self.aesthetic_weight,
+            alignment_weight=self.alignment_weight,
         )
-        score = float(metrics.get("final") or 0.0)
         if guard_report is not None:
             score = rerank_priority(score, guard_report)
+        ocr_penalty = float(metrics.get("ocr_penalty") or 1.0)
+        if self.ocr_penalty_weight is not None and float(self.ocr_penalty_weight) > 0.0:
+            score = apply_ocr_rerank_weight(score, ocr_penalty, self.ocr_penalty_weight)
         if self.metric_opt.enabled and float(self.metric_opt.rerank_weight_ocr) > 0.0:
             ocr_info = inspect_metric_opt_ocr(svg, self.metric_opt)
             penalty = float(ocr_info.get("penalty") or metrics.get("ocr_penalty") or 1.0)
@@ -171,9 +339,66 @@ class DiffusionSvgBackend:
             if metric_stats is not None:
                 metric_stats["rerank_penalty"] = penalty
                 metric_stats["rerank_score"] = score
+        metrics = dict(metrics)
+        metrics["vectorizer"] = vectorizer
+        metrics["rerank_score"] = score
+        metrics["preprocess_aware_rerank"] = self.preprocess_aware_rerank
+        self.last_rerank_stats.append(
+            {
+                "candidate": index,
+                "vectorizer": vectorizer,
+                "score": score,
+                "final": metrics.get("final"),
+                "aesthetic": metrics.get("aesthetic"),
+                "vqa": metrics.get("vqa"),
+                "vqa_adjusted": metrics.get("vqa_adjusted"),
+                "ocr_penalty": metrics.get("ocr_penalty"),
+                "apply_preprocess": bool(metrics.get("apply_preprocess")),
+                "svg_bytes": metrics.get("svg_bytes"),
+            }
+        )
         return svg, score, metrics
 
-    def _iter_candidate_images(self, description: str):
+    def _score_svg(
+        self,
+        svg: str,
+        description: str,
+        questions: list[dict[str, Any]] | None,
+        index: int,
+        vectorizer: str,
+    ) -> dict[str, Any]:
+        item_id = f"cand{index}" if vectorizer == "opencv" else f"cand{index}-{vectorizer}"
+        kwargs: dict[str, Any] = {
+            "description": description,
+            "questions": questions,
+            "item_id": item_id,
+        }
+        if self.preprocess_aware_rerank:
+            kwargs["apply_preprocess"] = True
+        try:
+            return score_item(svg, **kwargs)
+        except TypeError:
+            # Older test doubles may not accept apply_preprocess.
+            kwargs.pop("apply_preprocess", None)
+            return score_item(svg, **kwargs)
+
+    def _vectorize(self, image: Any, vectorizer: str) -> str:
+        if vectorizer == "vtracer":
+            return image_to_svg_vtracer(image)
+        return image_to_svg(image)
+
+    def _active_vectorizers(self) -> tuple[str, ...]:
+        active: list[str] = []
+        for name in self.vectorizers:
+            if name == "vtracer" and not vtracer_available():
+                if "opencv" in self.vectorizers or "opencv" in active:
+                    LOGGER.info("vtracer unavailable; skipping duplicate OpenCV fallback")
+                    continue
+            if name not in active:
+                active.append(name)
+        return tuple(active) or ("opencv",)
+
+    def _iter_candidate_images(self, description: str, started: float | None = None):
         """Yield rasters one candidate at a time so timeouts can keep finished SVGs."""
         diffusion = self.diffusion
         can_step = all(hasattr(diffusion, attr) for attr in ("generate_candidates", "candidates", "seed"))
@@ -181,6 +406,8 @@ class DiffusionSvgBackend:
             images = diffusion.generate_candidates(description)
             for index, image in enumerate(images):
                 if self._cancel.is_set() and index > 0:
+                    break
+                if index > 0 and started is not None and self._time_budget_exhausted(started):
                     break
                 yield index, image
             return
@@ -191,6 +418,13 @@ class DiffusionSvgBackend:
             for index in range(self.candidates):
                 if self._cancel.is_set() and index > 0:
                     break
+                if index > 0 and started is not None and self._time_budget_exhausted(started):
+                    LOGGER.info(
+                        "time budget exhausted before candidate=%s budget=%.3fs",
+                        index,
+                        self.time_budget_seconds,
+                    )
+                    break
                 diffusion.candidates = 1
                 diffusion.seed = int(original_seed) + index
                 images = diffusion.generate_candidates(description)
@@ -199,6 +433,16 @@ class DiffusionSvgBackend:
         finally:
             diffusion.candidates = original_candidates
             diffusion.seed = original_seed
+
+    def _should_early_stop(self, best_score: float, best_svg: str | None) -> bool:
+        if self.early_stop_score is None or best_svg is None:
+            return False
+        return float(best_score) >= float(self.early_stop_score)
+
+    def _time_budget_exhausted(self, started: float) -> bool:
+        if self.time_budget_seconds is None:
+            return False
+        return (time.perf_counter() - started) >= float(self.time_budget_seconds)
 
     def _reset_completed(self) -> None:
         with self._lock:
