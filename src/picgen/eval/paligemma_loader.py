@@ -387,6 +387,11 @@ def unload_paligemma() -> None:
     release_paligemma()
 
 
+def paligemma_is_loaded() -> bool:
+    """Return True when a live PaliGemma bundle is cached in this process."""
+    return any(isinstance(value, dict) and value.get("model") is not None for value in PALIGEMMA_CACHE.values())
+
+
 def _cache_key(weights_dir: str | Path | None) -> str:
     return f"{resolve_weights_dir(weights_dir)}|disabled={paligemma_disabled()}"
 

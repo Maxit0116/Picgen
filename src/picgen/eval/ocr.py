@@ -143,6 +143,18 @@ def heuristic_detect_chars(image: Image.Image | np.ndarray) -> int:
     return int(detected)
 
 
+def heuristic_detect_text(image: Image.Image | np.ndarray) -> dict[str, Any]:
+    """CPU glyph heuristic that never loads PaliGemma. Used for generation-time rerank."""
+    detected_chars = heuristic_detect_chars(image)
+    return {
+        "detected_chars": detected_chars,
+        "text": "",
+        "penalty": ocr_penalty(detected_chars),
+        "source": "heuristic",
+        "missing_models": [],
+    }
+
+
 def _load_paligemma(weights_dir: str | Path | None = None):
     return load_paligemma(weights_dir)
 

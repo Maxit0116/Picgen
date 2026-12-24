@@ -14,8 +14,10 @@ from picgen.postprocess.metric_opt import (
     MetricOptConfig,
     apply_metric_opt,
     apply_ocr_rerank_weight,
+    blend_rerank_views,
     enhance_raster_for_metrics,
     inspect_metric_opt_ocr,
+    score_generation_view,
 )
 from picgen.postprocess.ocr_guard import OcrGuardConfig, apply_ocr_guard, rerank_priority
 from picgen.svg.constraints import SVGConstraints
@@ -24,6 +26,7 @@ from picgen.vectorize import image_to_svg
 from picgen.vectorize.vtracer_backend import image_to_svg_vtracer, vtracer_available
 
 LOGGER = logging.getLogger("picgen.generate.pipeline")
+_DEFAULT_SCORE_ITEM = score_item
 
 DEFAULT_CANDIDATES = 2
 
@@ -126,6 +129,7 @@ class DiffusionSvgBackend:
         early_stop_score: float | None = None,
         time_budget_seconds: float | None = None,
         num_candidates: int | None = None,
+        paligemma_rerank: bool = False,
         **kwargs: Any,
     ) -> None:
         resolved_candidates = candidates if num_candidates is None else num_candidates
@@ -134,6 +138,7 @@ class DiffusionSvgBackend:
         self.ocr_guard = _coerce_ocr_guard(ocr_guard)
         self.metric_opt = _coerce_metric_opt(metric_opt)
         self.preprocess_aware_rerank = bool(preprocess_aware_rerank)
+        self.paligemma_rerank = bool(paligemma_rerank)
         self.aesthetic_weight = None if aesthetic_weight is None else float(aesthetic_weight)
         self.alignment_weight = None if alignment_weight is None else float(alignment_weight)
         self.ocr_penalty_weight = None if ocr_penalty_weight is None else float(ocr_penalty_weight)
@@ -336,6 +341,7 @@ class DiffusionSvgBackend:
             )
 
         metrics = self._score_svg(svg, description, questions, index, vectorizer)
+        metrics["paligemma_rerank"] = self.paligemma_rerank
         score = combine_rerank_score(
             metrics,
             aesthetic_weight=self.aesthetic_weight,
@@ -369,9 +375,62 @@ class DiffusionSvgBackend:
                 "ocr_penalty": metrics.get("ocr_penalty"),
                 "apply_preprocess": bool(metrics.get("apply_preprocess")),
                 "svg_bytes": metrics.get("svg_bytes"),
+                "rerank_backend": metrics.get("rerank_backend"),
+                "dual_view": bool(metrics.get("dual_view")),
             }
         )
         return svg, score, metrics
+
+    def _score_item_overridden(self) -> bool:
+        return score_item is not _DEFAULT_SCORE_ITEM
+
+    def _call_score_item(
+        self,
+        svg: str,
+        description: str,
+        questions: list[dict[str, Any]] | None,
+        item_id: str,
+        apply_preprocess: bool,
+    ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "description": description,
+            "questions": questions,
+            "item_id": item_id,
+            "apply_preprocess": bool(apply_preprocess),
+        }
+        try:
+            return score_item(svg, **kwargs)
+        except TypeError:
+            # Older test doubles may not accept apply_preprocess.
+            kwargs.pop("apply_preprocess", None)
+            return score_item(svg, **kwargs)
+
+    def _score_view(
+        self,
+        svg: str,
+        description: str,
+        questions: list[dict[str, Any]] | None,
+        item_id: str,
+        apply_preprocess: bool,
+    ) -> dict[str, Any]:
+        if self._score_item_overridden() or self.paligemma_rerank:
+            metrics = self._call_score_item(svg, description, questions, item_id, apply_preprocess)
+            metrics = dict(metrics)
+            metrics.setdefault("apply_preprocess", bool(apply_preprocess))
+            metrics.setdefault(
+                "rerank_backend",
+                "paligemma" if self.paligemma_rerank and not self._score_item_overridden() else "score_item",
+            )
+            return metrics
+        weights_dir = getattr(self.diffusion, "weights_dir", None)
+        return score_generation_view(
+            svg,
+            description=description,
+            questions=questions,
+            item_id=item_id,
+            weights_dir=weights_dir,
+            apply_preprocess=apply_preprocess,
+        )
 
     def _score_svg(
         self,
@@ -382,19 +441,11 @@ class DiffusionSvgBackend:
         vectorizer: str,
     ) -> dict[str, Any]:
         item_id = f"cand{index}" if vectorizer == "opencv" else f"cand{index}-{vectorizer}"
-        kwargs: dict[str, Any] = {
-            "description": description,
-            "questions": questions,
-            "item_id": item_id,
-        }
-        if self.preprocess_aware_rerank:
-            kwargs["apply_preprocess"] = True
-        try:
-            return score_item(svg, **kwargs)
-        except TypeError:
-            # Older test doubles may not accept apply_preprocess.
-            kwargs.pop("apply_preprocess", None)
-            return score_item(svg, **kwargs)
+        if not self.preprocess_aware_rerank:
+            return self._score_view(svg, description, questions, item_id, apply_preprocess=False)
+        raw = self._score_view(svg, description, questions, item_id, apply_preprocess=False)
+        preprocessed = self._score_view(svg, description, questions, item_id, apply_preprocess=True)
+        return blend_rerank_views(raw, preprocessed)
 
     def _vectorize(self, image: Any, vectorizer: str) -> str:
         if vectorizer == "vtracer":

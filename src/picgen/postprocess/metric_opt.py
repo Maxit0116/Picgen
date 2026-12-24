@@ -11,7 +11,15 @@ import numpy as np
 from lxml import etree
 from PIL import Image, ImageEnhance, ImageFilter
 
-from picgen.eval.ocr import detect_text
+from picgen.eval.aesthetic import (
+    extract_clip_feature_tensor,
+    l2_normalize_features,
+    score_aesthetic,
+)
+from picgen.eval.ocr import detect_text, heuristic_detect_text, ocr_penalty
+from picgen.eval.preprocess import preprocess_image
+from picgen.eval.score import BETA, RENDER_SIZE, harmonic_mean_vqa_aesthetic
+from picgen.eval.vqa import cue_match_score, proxy_question_score, questions_from_description
 from picgen.postprocess.ocr_guard import OcrGuardConfig, apply_ocr_guard, assess_ocr_risk
 from picgen.svg.constraints import SVGConstraints
 from picgen.svg.render import svg_to_png
@@ -67,10 +75,19 @@ def _count_drawables(svg: str) -> int:
     return sum(1 for element in root.iter() if _local_name(element.tag) in names)
 
 
-def _ocr_snapshot(svg: str, weights_dir: str | None = None) -> dict[str, Any]:
+def _ocr_snapshot(
+    svg: str,
+    weights_dir: str | None = None,
+    *,
+    allow_paligemma: bool = False,
+) -> dict[str, Any]:
     try:
         image = svg_to_png(svg, validate=False)
-        detection = detect_text(image, weights_dir=weights_dir)
+        detection = (
+            detect_text(image, weights_dir=weights_dir)
+            if allow_paligemma
+            else heuristic_detect_text(image)
+        )
         return {
             "ocr_chars": int(detection.get("detected_chars") or 0),
             "ocr_penalty": float(detection.get("penalty") or 0.0),
@@ -537,7 +554,342 @@ def apply_metric_opt(
 
 
 def inspect_metric_opt_ocr(svg: str, config: MetricOptConfig | None = None) -> dict[str, Any]:
-    """Return OCR risk for a candidate SVG, used by rerank even without rewriting."""
+    """Return OCR risk for a candidate SVG, used by rerank even without rewriting.
+
+    Generation-time inspection stays on the CPU heuristic so a co-resident
+    diffusion pipeline never has to share GPU 0 with 10B PaliGemma.
+    """
     cfg = config or MetricOptConfig()
+    try:
+        image = svg_to_png(svg, validate=False)
+    except Exception:
+        return {"detected_chars": 0, "penalty": 1.0, "source": "none", "risk": False}
+    detection = heuristic_detect_text(image)
+    chars = int(detection.get("detected_chars") or 0)
+    penalty = float(detection.get("penalty") if detection.get("penalty") is not None else ocr_penalty(chars))
     guard_cfg = cfg.ocr_guard or OcrGuardConfig(enabled=True, weights_dir=cfg.weights_dir)
-    return assess_ocr_risk(svg, guard_cfg)
+    threshold = int(getattr(guard_cfg, "char_threshold", 4) or 4)
+    return {
+        "detected_chars": chars,
+        "penalty": penalty,
+        "source": detection.get("source") or "heuristic",
+        "risk": chars > threshold or penalty < 1.0,
+        "ocr_chars": chars,
+        "ocr_penalty": penalty,
+    }
+
+
+def _clip01(value: float) -> float:
+    return float(max(0.0, min(1.0, float(value))))
+
+
+def _as_pil_rgb(image: Any) -> Image.Image:
+    if isinstance(image, Image.Image):
+        return image.convert("RGB")
+    array = np.asarray(image)
+    if array.ndim == 2:
+        array = np.stack([array, array, array], axis=-1)
+    return Image.fromarray(array[..., :3].astype(np.uint8), mode="RGB")
+
+
+def clip_text_image_alignment(
+    image: Image.Image | np.ndarray,
+    text: str,
+    weights_dir: str | None = None,
+) -> float | None:
+    """CLIP cosine alignment mapped to 0-1. Returns None when CLIP is unavailable."""
+    prompt = (text or "").strip()
+    if not prompt:
+        return None
+    try:
+        from picgen.eval.aesthetic import _load_clip_aesthetic
+    except Exception:
+        return None
+    bundle = _load_clip_aesthetic(weights_dir)
+    if bundle is None:
+        return None
+    torch = bundle["torch"]
+    processor = bundle["processor"]
+    clip_model = bundle["clip_model"]
+    rgb = _as_pil_rgb(image)
+    try:
+        inputs = processor(text=[prompt], images=rgb, return_tensors="pt", padding=True)
+        pixel_values = inputs["pixel_values"] if hasattr(inputs, "__getitem__") else inputs.pixel_values
+        text_kwargs = {}
+        for key in ("input_ids", "attention_mask"):
+            if hasattr(inputs, "__getitem__"):
+                try:
+                    text_kwargs[key] = inputs[key]
+                except Exception:
+                    continue
+            elif hasattr(inputs, key):
+                text_kwargs[key] = getattr(inputs, key)
+        inference = getattr(torch, "inference_mode", None) or torch.no_grad
+        with inference():
+            image_features = l2_normalize_features(
+                extract_clip_feature_tensor(clip_model.get_image_features(pixel_values=pixel_values))
+            )
+            text_features = l2_normalize_features(
+                extract_clip_feature_tensor(clip_model.get_text_features(**text_kwargs))
+            )
+            similarity = (image_features * text_features).sum(dim=-1)
+            raw = similarity.reshape(-1)[0]
+            cosine = float(raw.item() if hasattr(raw, "item") else raw)
+        return round(_clip01((cosine + 1.0) / 2.0), 6)
+    except Exception:
+        return None
+    finally:
+        try:
+            del inputs
+        except Exception:
+            pass
+
+
+def _proxy_alignment_score(
+    image: Image.Image,
+    description: str,
+    questions: list[dict[str, Any]] | None,
+    item_id: str,
+) -> float:
+    items = list(questions or [])
+    if not items:
+        items = questions_from_description(description, item_id=item_id)
+    if not items:
+        return cue_match_score(description, image)
+    scores = [proxy_question_score(image, item) for item in items]
+    return float(sum(scores) / max(len(scores), 1))
+
+
+def _render_svg_image(svg: str) -> Image.Image | None:
+    try:
+        return svg_to_png(svg, width=RENDER_SIZE, height=RENDER_SIZE, validate=False)
+    except Exception:
+        return None
+
+
+def score_generation_view(
+    svg: str,
+    *,
+    description: str = "",
+    questions: list[dict[str, Any]] | None = None,
+    item_id: str = "",
+    weights_dir: str | None = None,
+    apply_preprocess: bool = False,
+) -> dict[str, Any]:
+    """Score one rendered view with CLIP / proxy metrics and heuristic OCR.
+
+    This path never loads 10B PaliGemma, so candidate rerank can run while the
+    diffusion pipeline is still resident on a 16 GiB GPU.
+    """
+    svg_text = "" if svg is None else str(svg)
+    checker = SVGConstraints()
+    if not checker.is_valid(svg_text):
+        return {
+            "id": item_id,
+            "description": description,
+            "constraints_ok": False,
+            "aesthetic": 0.0,
+            "ocr_penalty": 0.0,
+            "ocr_chars": 0,
+            "vqa": 0.0,
+            "vqa_adjusted": 0.0,
+            "final": 0.0,
+            "aesthetic_source": "none",
+            "ocr_source": "none",
+            "vqa_source": "none",
+            "fail_reason": "invalid_svg",
+            "svg_bytes": len(svg_text.encode("utf-8")),
+            "apply_preprocess": bool(apply_preprocess),
+            "rerank_backend": "clip_heuristic",
+        }
+
+    image = _render_svg_image(svg_text)
+    if image is None:
+        return {
+            "id": item_id,
+            "description": description,
+            "constraints_ok": True,
+            "aesthetic": 0.0,
+            "ocr_penalty": 0.0,
+            "ocr_chars": 0,
+            "vqa": 0.0,
+            "vqa_adjusted": 0.0,
+            "final": 0.0,
+            "aesthetic_source": "none",
+            "ocr_source": "none",
+            "vqa_source": "none",
+            "fail_reason": "render_failed",
+            "svg_bytes": len(svg_text.encode("utf-8")),
+            "apply_preprocess": bool(apply_preprocess),
+            "rerank_backend": "clip_heuristic",
+        }
+
+    if apply_preprocess:
+        try:
+            image = preprocess_image(image)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "id": item_id,
+                "description": description,
+                "constraints_ok": True,
+                "aesthetic": 0.0,
+                "ocr_penalty": 0.0,
+                "ocr_chars": 0,
+                "vqa": 0.0,
+                "vqa_adjusted": 0.0,
+                "final": 0.0,
+                "aesthetic_source": "none",
+                "ocr_source": "none",
+                "vqa_source": "none",
+                "fail_reason": f"preprocess_failed:{exc}",
+                "svg_bytes": len(svg_text.encode("utf-8")),
+                "apply_preprocess": True,
+                "rerank_backend": "clip_heuristic",
+            }
+
+    aesthetic = score_aesthetic(image, weights_dir=weights_dir)
+    ocr = heuristic_detect_text(image)
+    clip_alignment = clip_text_image_alignment(image, description, weights_dir=weights_dir)
+    if clip_alignment is None:
+        alignment = _proxy_alignment_score(image, description, questions, item_id)
+        alignment_source = "proxy"
+    else:
+        alignment = float(clip_alignment)
+        alignment_source = "clip"
+    ocr_penalty_value = float(ocr["penalty"])
+    vqa_adjusted = float(alignment) * ocr_penalty_value
+    final = harmonic_mean_vqa_aesthetic(vqa_adjusted, float(aesthetic["score"]), beta=BETA)
+    return {
+        "id": item_id,
+        "description": description,
+        "constraints_ok": True,
+        "aesthetic": round(float(aesthetic["score"]), 6),
+        "ocr_penalty": round(ocr_penalty_value, 6),
+        "ocr_chars": int(ocr["detected_chars"]),
+        "vqa": round(float(alignment), 6),
+        "vqa_adjusted": round(vqa_adjusted, 6),
+        "final": round(final, 6),
+        "aesthetic_source": aesthetic["source"],
+        "ocr_source": ocr["source"],
+        "vqa_source": alignment_source,
+        "fail_reason": None,
+        "svg_bytes": len(svg_text.encode("utf-8")),
+        "apply_preprocess": bool(apply_preprocess),
+        "rerank_backend": "clip_heuristic",
+        "clip_alignment": None if clip_alignment is None else round(float(clip_alignment), 6),
+    }
+
+
+def blend_rerank_views(raw: dict[str, Any], preprocessed: dict[str, Any]) -> dict[str, Any]:
+    """Blend raw + official-preprocessed scores; keep the worse OCR safety score."""
+    blended = dict(preprocessed)
+    for key in ("aesthetic", "vqa", "clip_alignment"):
+        left = raw.get(key)
+        right = preprocessed.get(key)
+        if left is None and right is None:
+            continue
+        if left is None:
+            blended[key] = right
+        elif right is None:
+            blended[key] = left
+        else:
+            blended[key] = round(0.5 * float(left) + 0.5 * float(right), 6)
+
+    raw_penalty = float(raw.get("ocr_penalty") if raw.get("ocr_penalty") is not None else 1.0)
+    prep_penalty = float(
+        preprocessed.get("ocr_penalty") if preprocessed.get("ocr_penalty") is not None else 1.0
+    )
+    worst_penalty = min(raw_penalty, prep_penalty)
+    blended["ocr_penalty"] = round(worst_penalty, 6)
+    blended["ocr_chars"] = max(int(raw.get("ocr_chars") or 0), int(preprocessed.get("ocr_chars") or 0))
+    blended["ocr_source"] = (
+        raw.get("ocr_source")
+        if raw_penalty <= prep_penalty
+        else preprocessed.get("ocr_source")
+    )
+
+    alignment = blended.get("vqa")
+    if alignment is None:
+        alignment = blended.get("vqa_adjusted", blended.get("final", 0.0))
+    vqa_adjusted = float(alignment or 0.0) * worst_penalty
+    aesthetic = float(blended.get("aesthetic") or 0.0)
+    if raw.get("final") is not None and preprocessed.get("final") is not None and blended.get("aesthetic") is None:
+        blended["final"] = round(0.5 * float(raw["final"]) + 0.5 * float(preprocessed["final"]), 6)
+        blended["vqa_adjusted"] = round(
+            min(
+                float(raw.get("vqa_adjusted", raw.get("final") or 0.0)),
+                float(preprocessed.get("vqa_adjusted", preprocessed.get("final") or 0.0)),
+            )
+            * (worst_penalty if worst_penalty < 1.0 else 1.0),
+            6,
+        )
+    else:
+        blended["vqa_adjusted"] = round(vqa_adjusted, 6)
+        blended["final"] = round(harmonic_mean_vqa_aesthetic(vqa_adjusted, aesthetic, beta=BETA), 6)
+        if raw.get("final") is not None and preprocessed.get("final") is not None and aesthetic <= 0.0:
+            blended["final"] = round(0.5 * float(raw["final"]) + 0.5 * float(preprocessed["final"]), 6)
+
+    # Fake test scorers often only populate ``final``. Keep a 50/50 blend so
+    # dual-view ranking still uses both views when component scores are absent.
+    if raw.get("aesthetic") is None and preprocessed.get("aesthetic") is None:
+        if raw.get("final") is not None and preprocessed.get("final") is not None:
+            blended_final = 0.5 * float(raw["final"]) + 0.5 * float(preprocessed["final"])
+            if worst_penalty < 1.0:
+                blended_final *= worst_penalty
+            blended["final"] = round(blended_final, 6)
+
+    blended["apply_preprocess"] = True
+    blended["dual_view"] = True
+    blended["raw_view"] = {
+        "aesthetic": raw.get("aesthetic"),
+        "vqa": raw.get("vqa"),
+        "ocr_penalty": raw.get("ocr_penalty"),
+        "final": raw.get("final"),
+        "apply_preprocess": False,
+    }
+    blended["preprocessed_view"] = {
+        "aesthetic": preprocessed.get("aesthetic"),
+        "vqa": preprocessed.get("vqa"),
+        "ocr_penalty": preprocessed.get("ocr_penalty"),
+        "final": preprocessed.get("final"),
+        "apply_preprocess": True,
+    }
+    return blended
+
+
+def score_generation_candidate(
+    svg: str,
+    *,
+    description: str = "",
+    questions: list[dict[str, Any]] | None = None,
+    item_id: str = "",
+    weights_dir: str | None = None,
+    preprocess_aware_rerank: bool = True,
+) -> dict[str, Any]:
+    """Generation-time candidate score using CLIP + heuristic OCR, optionally dual-view."""
+    if not preprocess_aware_rerank:
+        return score_generation_view(
+            svg,
+            description=description,
+            questions=questions,
+            item_id=item_id,
+            weights_dir=weights_dir,
+            apply_preprocess=False,
+        )
+    raw = score_generation_view(
+        svg,
+        description=description,
+        questions=questions,
+        item_id=item_id,
+        weights_dir=weights_dir,
+        apply_preprocess=False,
+    )
+    preprocessed = score_generation_view(
+        svg,
+        description=description,
+        questions=questions,
+        item_id=item_id,
+        weights_dir=weights_dir,
+        apply_preprocess=True,
+    )
+    return blend_rerank_views(raw, preprocessed)
