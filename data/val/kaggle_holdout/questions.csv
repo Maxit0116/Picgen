@@ -1,0 +1,121 @@
+id,question,choices,answer
+c3a91e,Is the valley misty?,"[""no"", ""yes""]",yes
+c3a91e,Is the scene a desert of sand dunes?,"[""no"", ""yes""]",no
+c3a91e,What trees fill the valley?,"[""pine"", ""palm"", ""cactus"", ""bamboo""]",pine
+c3a91e,What crosses the valley?,"[""a wooden footbridge"", ""a railway"", ""a stone wall"", ""a highway""]",a wooden footbridge
+d4b02f,Are the dunes golden?,"[""no"", ""yes""]",yes
+d4b02f,Is the sky described as a starlit night?,"[""no"", ""yes""]",no
+d4b02f,What covers the ground?,"[""sand dunes"", ""snow"", ""wheat"", ""water""]",sand dunes
+d4b02f,What color is the noon sky?,"[""turquoise"", ""crimson"", ""black"", ""gray""]",turquoise
+e5c130,Is the cliff on a coast?,"[""no"", ""yes""]",yes
+e5c130,Is the water described as perfectly still?,"[""no"", ""yes""]",no
+e5c130,What is crashing against the cliff?,"[""white surf"", ""dry sand"", ""falling snow"", ""lava""]",white surf
+e5c130,How is the cliff described?,"[""rocky"", ""wooden"", ""glass"", ""metal""]",rocky
+f6d241,Is the fjord icy?,"[""no"", ""yes""]",yes
+f6d241,Are the clouds described as a clear sunset?,"[""no"", ""yes""]",no
+f6d241,What body of water is shown?,"[""a fjord"", ""a lagoon"", ""a marsh"", ""a pool""]",a fjord
+f6d241,How are the northern clouds described?,"[""pale"", ""neon"", ""crimson"", ""absent""]",pale
+17e352,Is the forest quiet?,"[""no"", ""yes""]",yes
+17e352,Is the forest described as burning?,"[""no"", ""yes""]",no
+17e352,What trees fill the forest?,"[""cedar"", ""palm"", ""cactus"", ""bamboo""]",cedar
+17e352,What recently fell on the forest?,"[""rainfall"", ""snow paint"", ""sand"", ""ash""]",rainfall
+28f463,Are the canyon walls red?,"[""no"", ""yes""]",yes
+28f463,Is the river described as frozen solid?,"[""no"", ""yes""]",no
+28f463,What color is the river?,"[""green"", ""black"", ""gold"", ""white""]",green
+28f463,What stands beside the river?,"[""canyon walls"", ""city towers"", ""sand dunes"", ""a lighthouse""]",canyon walls
+390574,Is the beach moonlit?,"[""no"", ""yes""]",yes
+390574,Is the sand described as dry and pale?,"[""no"", ""yes""]",no
+390574,What covers the beach?,"[""dark wet sand"", ""snow"", ""grass"", ""cobblestones""]",dark wet sand
+390574,When is the beach shown?,"[""moonlit night"", ""bright noon"", ""indoor hall"", ""dawn fog only""]",moonlit night
+4a1685,Are the hills rolling?,"[""no"", ""yes""]",yes
+4a1685,Are the hills described as snow-covered peaks?,"[""no"", ""yes""]",no
+4a1685,What covers the hills?,"[""lavender"", ""pine forest"", ""city blocks"", ""ice""]",lavender
+4a1685,How is the dawn described?,"[""soft peach"", ""storm black"", ""neon green"", ""midnight""]",soft peach
+5b2796,Is the waterfall frozen?,"[""no"", ""yes""]",yes
+5b2796,Is the mountainside described as sandy desert?,"[""no"", ""yes""]",no
+5b2796,What is frozen?,"[""a waterfall"", ""a river boat"", ""a wheat field"", ""a lagoon""]",a waterfall
+5b2796,What rock forms the mountainside?,"[""granite"", ""sandstone only"", ""chalk paint"", ""wood""]",granite
+6c38a7,Is the tarn still?,"[""no"", ""yes""]",yes
+6c38a7,Is the water described as crashing ocean surf?,"[""no"", ""yes""]",no
+6c38a7,What rings the tarn?,"[""russet grasses"", ""city buildings"", ""palm trees"", ""cactus""]",russet grasses
+6c38a7,What kind of water is shown?,"[""a highland tarn"", ""a swimming pool"", ""a harbor"", ""a canal lock""]",a highland tarn
+7d49b8,Are the hexagons stacked?,"[""no"", ""yes""]",yes
+7d49b8,Are the shapes primarily circles?,"[""no"", ""yes""]",no
+7d49b8,What color are the hexagons?,"[""cobalt"", ""khaki"", ""ivory"", ""black""]",cobalt
+7d49b8,What do the hexagons form?,"[""a rising tower"", ""a single ring"", ""scattered dots"", ""a landscape""]",a rising tower
+8e5ac9,Are the circles overlapping?,"[""no"", ""yes""]",yes
+8e5ac9,Are the circles described as teal?,"[""no"", ""yes""]",no
+8e5ac9,What color are the circles?,"[""amber"", ""navy"", ""white"", ""lime""]",amber
+8e5ac9,What color is the field behind them?,"[""charcoal"", ""cream"", ""gold"", ""pink""]",charcoal
+9f6bda,Is there a spiral?,"[""no"", ""yes""]",yes
+9f6bda,Is the square described as navy?,"[""no"", ""yes""]",no
+9f6bda,What color is the spiral?,"[""mint"", ""black"", ""gold"", ""crimson""]",mint
+9f6bda,What shape does the spiral unfold from?,"[""a coral square"", ""a white disk"", ""a triangle"", ""a hexagon""]",a coral square
+a07ceb,Are the chevrons ivory?,"[""no"", ""yes""]",yes
+a07ceb,Is the ground described as cream?,"[""no"", ""yes""]",no
+a07ceb,What shapes march across the ground?,"[""chevrons"", ""circles"", ""cubes"", ""crescents""]",chevrons
+a07ceb,What color is the ground?,"[""deep teal"", ""charcoal"", ""gold"", ""white""]",deep teal
+b18dfc,Are the diamonds translucent?,"[""no"", ""yes""]",yes
+b18dfc,Are the rings described as crimson?,"[""no"", ""yes""]",no
+b18dfc,What color are the diamonds?,"[""gold"", ""teal"", ""ivory"", ""black""]",gold
+b18dfc,What are the diamonds nested inside?,"[""navy rings"", ""a forest"", ""a coat"", ""sand dunes""]",navy rings
+c29e0d,Are the shards jagged?,"[""no"", ""yes""]",yes
+c29e0d,Is the center described as white?,"[""no"", ""yes""]",no
+c29e0d,What color are the shards?,"[""lilac"", ""khaki"", ""green"", ""silver""]",lilac
+c29e0d,What do the shards radiate from?,"[""a black center"", ""a gold cube"", ""a river"", ""a hat""]",a black center
+d3af1e,Are the copper lines thin?,"[""no"", ""yes""]",yes
+d3af1e,Is the ground color described as navy?,"[""no"", ""yes""]",no
+d3af1e,What forms the lattice?,"[""thin copper lines"", ""thick red bars"", ""green dots"", ""white cubes""]",thin copper lines
+d3af1e,What color sits behind the lattice?,"[""cream"", ""black"", ""lime"", ""teal""]",cream
+e4b02f,Are the squares concentric?,"[""no"", ""yes""]",yes
+e4b02f,Are the squares described as crimson?,"[""no"", ""yes""]",no
+e4b02f,What color are the squares?,"[""indigo"", ""gold"", ""orange"", ""khaki""]",indigo
+e4b02f,What color do the squares shrink toward?,"[""white"", ""black"", ""green"", ""brown""]",white
+f5c130,Are the dots scattered?,"[""no"", ""yes""]",yes
+f5c130,Do the dots form a rigid square grid?,"[""no"", ""yes""]",no
+f5c130,What color are the dots?,"[""crimson"", ""navy"", ""ivory"", ""black""]",crimson
+f5c130,What shape do the dots form?,"[""a loose wave"", ""a cube"", ""a triangle"", ""a single ring""]",a loose wave
+06d241,Are there crescent shapes?,"[""no"", ""yes""]",yes
+06d241,Is the disk described as navy?,"[""no"", ""yes""]",no
+06d241,What color are the crescents?,"[""sage"", ""black"", ""gold"", ""white""]",sage
+06d241,What do the crescents orbit?,"[""an ochre disk"", ""a pine tree"", ""a coat"", ""a river""]",an ochre disk
+b7c4d1,Is the peacoat made of wool?,"[""no"", ""yes""]",yes
+b7c4d1,Is the peacoat described as orange?,"[""no"", ""yes""]",no
+b7c4d1,What color is the peacoat?,"[""navy"", ""white"", ""red"", ""khaki""]",navy
+b7c4d1,What kind of buttons are on the coat?,"[""brass buttons"", ""wooden toggles"", ""no buttons"", ""plastic snaps""]",brass buttons
+c8d5e2,Are the shorts made of linen?,"[""no"", ""yes""]",yes
+c8d5e2,Are the shorts described as leather?,"[""no"", ""yes""]",no
+c8d5e2,What color are the shorts?,"[""olive"", ""black"", ""crimson"", ""white""]",olive
+c8d5e2,What is at the waist?,"[""a drawstring"", ""a zipper only"", ""a fur belt"", ""metal chains""]",a drawstring
+d9e6f3,Is the jacket made of silk?,"[""no"", ""yes""]",yes
+d9e6f3,Is the jacket described as a wool peacoat?,"[""no"", ""yes""]",no
+d9e6f3,What color is the jacket?,"[""cream"", ""navy"", ""black"", ""red""]",cream
+d9e6f3,How are the sleeves described?,"[""wide"", ""missing"", ""tight cuffs only"", ""rolled short""]",wide
+eaf704,Are the gloves made of leather?,"[""no"", ""yes""]",yes
+eaf704,Are the gloves described as white wool mittens?,"[""no"", ""yes""]",no
+eaf704,What color are the gloves?,"[""black"", ""gold"", ""pink"", ""green""]",black
+eaf704,What detail is on the gloves?,"[""contrast stitching"", ""fur cuffs"", ""tassels"", ""buckles only""]",contrast stitching
+fb0815,Is the dress made of corduroy?,"[""no"", ""yes""]",yes
+fb0815,Is the item described as a pair of pants?,"[""no"", ""yes""]",no
+fb0815,What color is the dress?,"[""mustard"", ""navy"", ""white"", ""black""]",mustard
+fb0815,What type of clothing is shown?,"[""a shirt dress"", ""overalls"", ""a scarf"", ""boots""]",a shirt dress
+0c1926,Are the trousers made of wool?,"[""no"", ""yes""]",yes
+0c1926,Are the trousers described as pale sage linen?,"[""no"", ""yes""]",no
+0c1926,What color are the trousers?,"[""charcoal"", ""white"", ""orange"", ""lime""]",charcoal
+0c1926,What detail runs down the trousers?,"[""a sharp crease"", ""patch pockets only"", ""fringe"", ""a floral print""]",a sharp crease
+1d2a37,Is the beanie knitted?,"[""no"", ""yes""]",yes
+1d2a37,Is the beanie described as a wide straw hat?,"[""no"", ""yes""]",no
+1d2a37,What color is the beanie?,"[""rust"", ""white"", ""navy"", ""lime""]",rust
+1d2a37,What kind of brim does it have?,"[""a folded brim"", ""no brim"", ""a fur hood"", ""a veil""]",a folded brim
+2e3b48,Are the flats made of satin?,"[""no"", ""yes""]",yes
+2e3b48,Are the shoes described as tall hiking boots?,"[""no"", ""yes""]",no
+2e3b48,What color are the flats?,"[""ivory"", ""black"", ""red"", ""navy""]",ivory
+2e3b48,What ties the flats?,"[""ribbon ties"", ""metal buckles"", ""no ties"", ""fur straps""]",ribbon ties
+3f4c59,Is the parka quilted?,"[""no"", ""yes""]",yes
+3f4c59,Is the parka described as a silk scarf?,"[""no"", ""yes""]",no
+3f4c59,What color is the parka?,"[""teal"", ""cream"", ""black"", ""gold""]",teal
+3f4c59,What is on the hood?,"[""faux fur"", ""a ribbon bow"", ""no hood"", ""metal spikes""]",faux fur
+405d6a,Are the socks striped?,"[""no"", ""yes""]",yes
+405d6a,Are the socks described as solid black wool?,"[""no"", ""yes""]",no
+405d6a,What fabric are the socks?,"[""cotton"", ""leather"", ""silk only"", ""denim""]",cotton
+405d6a,Which two colors are named?,"[""navy and cream"", ""red and gold"", ""black only"", ""green and yellow""]",navy and cream
