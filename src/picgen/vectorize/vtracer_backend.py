@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from io import BytesIO
 from typing import Any
 
@@ -13,17 +14,40 @@ from PIL import Image
 from picgen.svg.constraints import SVGConstraints
 from picgen.svg.sanitize import ensure_valid_svg, sanitize_svg
 from picgen.vectorize.quantize import ImageLike
-from picgen.vectorize.to_svg import image_to_svg
+from picgen.vectorize.to_svg import compact_hex_color, compact_path_d, image_to_svg
 
 LOGGER = logging.getLogger("picgen.vectorize.vtracer")
 
 _DEFAULT_CANVAS = 384
-_DEFAULT_BYTE_BUDGET = 9500
 _HARD_MAX_BYTES = 10000
+_DEFAULT_BYTE_BUDGET = 10000
+_TARGET_BYTES = 9700
+_TARGET_LOW_BYTES = 9400
+_TARGET_HIGH_BYTES = 9800
 _SVG_NS = "http://www.w3.org/2000/svg"
+_COLOR_ATTRS = ("fill", "stroke", "stop-color", "flood-color", "lighting-color", "color")
+_WHITESPACE_RE = re.compile(r">\s+<")
 
-# Compact settings that stay closer to the 10KB contest budget.
+# Search from richer traces toward coarser ones so leftover budget can be filled.
 _VTRACER_ATTEMPTS: tuple[dict[str, Any], ...] = (
+    {
+        "mode": "polygon",
+        "filter_speckle": 4,
+        "max_colors": 12,
+        "path_precision": 1,
+        "optimize": 2,
+        "simplify": 1.0,
+        "color_precision": 6,
+    },
+    {
+        "mode": "polygon",
+        "filter_speckle": 6,
+        "max_colors": 10,
+        "path_precision": 1,
+        "optimize": 2,
+        "simplify": 1.2,
+        "color_precision": 6,
+    },
     {
         "mode": "polygon",
         "filter_speckle": 8,
@@ -97,6 +121,18 @@ def _resize_canvas(image: Image.Image, canvas_size: int) -> Image.Image:
     return image.resize((canvas_size, canvas_size), Image.Resampling.BOX)
 
 
+def _smooth_for_trace(image: Image.Image) -> Image.Image:
+    """Apply the same edge-preserving cleanup used by the OpenCV quantizer."""
+    import cv2
+
+    array = np.asarray(image.convert("RGB"), dtype=np.uint8)
+    if min(array.shape[:2]) < 3:
+        return image
+    smoothed = cv2.bilateralFilter(array, 7, 48.0, 7.0)
+    smoothed = cv2.medianBlur(smoothed, 3)
+    return Image.fromarray(smoothed, mode="RGB")
+
+
 def _png_bytes(image: Image.Image) -> bytes:
     buffer = BytesIO()
     image.save(buffer, format="PNG")
@@ -121,49 +157,156 @@ def extract_svg_fragment(svg_code: str) -> str:
     return svg_code[start : end + len("</svg>")].strip()
 
 
-def trim_svg_to_budget(svg_code: str, byte_budget: int = _DEFAULT_BYTE_BUDGET) -> str:
-    """Drop trailing drawable nodes until the document fits the byte budget."""
-    budget = max(1, min(int(byte_budget), _HARD_MAX_BYTES))
+def _parse_svg(svg_code: str) -> etree._Element | None:
+    parser = etree.XMLParser(resolve_entities=False, no_network=True, remove_comments=True)
+    try:
+        root = etree.fromstring(svg_code.encode("utf-8"), parser=parser)
+    except etree.XMLSyntaxError:
+        return None
+    if _local_name(root.tag) != "svg":
+        return None
+    return root
+
+
+def _serialize_svg(root: etree._Element) -> str:
+    cleaned = etree.tostring(root, encoding="unicode")
+    if not cleaned.strip().startswith("<svg"):
+        start = cleaned.find("<svg")
+        cleaned = cleaned[start:] if start != -1 else cleaned
+    return _WHITESPACE_RE.sub("><", cleaned.strip())
+
+
+def _strip_text_nodes(root: etree._Element) -> None:
+    if root.text is not None and not root.text.strip():
+        root.text = None
+    if root.tail is not None and not root.tail.strip():
+        root.tail = None
+    for child in list(root):
+        _strip_text_nodes(child)
+
+
+def _compact_color_attributes(element: etree._Element) -> None:
+    for attr in _COLOR_ATTRS:
+        value = element.get(attr)
+        if value:
+            element.set(attr, compact_hex_color(value))
+
+
+def _merge_consecutive_paths(root: etree._Element) -> None:
+    children = list(root)
+    index = 0
+    while index < len(children) - 1:
+        current = children[index]
+        nxt = children[index + 1]
+        if _local_name(current.tag) != "path" or _local_name(nxt.tag) != "path":
+            index += 1
+            continue
+        same_fill = (current.get("fill") or "") == (nxt.get("fill") or "")
+        same_rule = (current.get("fill-rule") or "") == (nxt.get("fill-rule") or "")
+        current_d = (current.get("d") or "").strip()
+        next_d = (nxt.get("d") or "").strip()
+        if same_fill and same_rule and current_d and next_d:
+            current.set("d", current_d + next_d)
+            root.remove(nxt)
+            children = list(root)
+            continue
+        index += 1
+
+
+def compact_svg_markup(svg_code: str) -> str:
+    """Minify colors, path data, whitespace, and consecutive same-fill paths."""
     fragment = extract_svg_fragment(svg_code)
     if not fragment:
         return fragment
-    if len(fragment.encode("utf-8")) <= budget:
+    root = _parse_svg(fragment)
+    if root is None:
         return fragment
 
-    parser = etree.XMLParser(resolve_entities=False, no_network=True, remove_comments=True)
-    try:
-        root = etree.fromstring(fragment.encode("utf-8"), parser=parser)
-    except etree.XMLSyntaxError:
+    _strip_text_nodes(root)
+    for element in root.iter():
+        _compact_color_attributes(element)
+        if _local_name(element.tag) == "path":
+            path_d = element.get("d")
+            if path_d:
+                compacted = compact_path_d(path_d)
+                if compacted:
+                    element.set("d", compacted)
+        for attr in list(element.attrib):
+            if attr.split("}")[-1] in {"class", "style", "version"}:
+                del element.attrib[attr]
+    _merge_consecutive_paths(root)
+    return _serialize_svg(root)
+
+
+def _hard_budget(byte_budget: int) -> int:
+    return max(1, min(int(byte_budget), _HARD_MAX_BYTES))
+
+
+def _budget_window(byte_budget: int) -> tuple[int, int, int]:
+    hard = _hard_budget(byte_budget)
+    if hard >= _TARGET_HIGH_BYTES:
+        return hard, _TARGET_LOW_BYTES, _TARGET_BYTES
+    target = max(1, min(hard, int(round(hard * 0.97))))
+    low = max(1, min(target, int(round(hard * 0.94))))
+    return hard, low, target
+
+
+def _is_better_candidate(
+    size: int,
+    best_size: int | None,
+    *,
+    low: int,
+    target: int,
+    hard: int,
+) -> bool:
+    if size > hard:
+        return False
+    if best_size is None:
+        return True
+    size_in_window = low <= size <= hard
+    best_in_window = low <= best_size <= hard
+    if size_in_window != best_in_window:
+        return size_in_window
+    if not size_in_window:
+        return size > best_size
+    size_delta = abs(size - target)
+    best_delta = abs(best_size - target)
+    if size_delta != best_delta:
+        return size_delta < best_delta
+    return size > best_size
+
+
+def trim_svg_to_budget(svg_code: str, byte_budget: int = _DEFAULT_BYTE_BUDGET) -> str:
+    """Drop trailing drawable nodes until the document fits the byte budget."""
+    budget = _hard_budget(byte_budget)
+    fragment = extract_svg_fragment(svg_code)
+    if not fragment:
         return fragment
+    compacted = compact_svg_markup(fragment)
+    candidate = compacted if compacted else fragment
+    if len(candidate.encode("utf-8")) <= budget:
+        return candidate
 
-    if _local_name(root.tag) != "svg":
-        return fragment
+    root = _parse_svg(candidate)
+    if root is None:
+        return candidate
 
-    def _serialize() -> str:
-        cleaned = etree.tostring(root, encoding="unicode")
-        if not cleaned.strip().startswith("<svg"):
-            start = cleaned.find("<svg")
-            cleaned = cleaned[start:] if start != -1 else cleaned
-        return cleaned
-
-    current = _serialize()
+    current = _serialize_svg(root)
     # Prefer dropping later details first so large background shapes survive.
     while len(current.encode("utf-8")) > budget:
         children = [child for child in list(root) if _local_name(child.tag) != "defs"]
         if not children:
             break
         root.remove(children[-1])
-        current = _serialize()
+        current = compact_svg_markup(_serialize_svg(root))
+        if not current:
+            current = _serialize_svg(root)
     return current
 
 
 def _ensure_canvas_attrs(svg_code: str, canvas_size: int) -> str:
-    parser = etree.XMLParser(resolve_entities=False, no_network=True, remove_comments=True)
-    try:
-        root = etree.fromstring(svg_code.encode("utf-8"), parser=parser)
-    except etree.XMLSyntaxError:
-        return svg_code
-    if _local_name(root.tag) != "svg":
+    root = _parse_svg(svg_code)
+    if root is None:
         return svg_code
     if not (root.get("width") or "").strip():
         root.set("width", str(canvas_size))
@@ -173,11 +316,7 @@ def _ensure_canvas_attrs(svg_code: str, canvas_size: int) -> str:
         root.set("viewBox", f"0 0 {canvas_size} {canvas_size}")
     if root.get("xmlns") is None and not str(root.tag).startswith("{"):
         root.set("xmlns", _SVG_NS)
-    cleaned = etree.tostring(root, encoding="unicode")
-    if not cleaned.strip().startswith("<svg"):
-        start = cleaned.find("<svg")
-        cleaned = cleaned[start:] if start != -1 else cleaned
-    return cleaned
+    return _serialize_svg(root)
 
 
 def _fits_budget(svg_code: str, byte_budget: int) -> bool:
@@ -197,16 +336,23 @@ def finalize_svg(
     canvas_size: int = _DEFAULT_CANVAS,
 ) -> str:
     """Sanitize, clip to the byte budget, and return a constraint-valid SVG."""
-    budget = max(1, min(int(byte_budget), _HARD_MAX_BYTES))
+    budget = _hard_budget(byte_budget)
     fragment = extract_svg_fragment(svg_code)
     prepared = _ensure_canvas_attrs(fragment, canvas_size) if fragment else fragment
-    trimmed = trim_svg_to_budget(prepared, budget)
+    compacted = compact_svg_markup(prepared) if prepared else prepared
+    trimmed = trim_svg_to_budget(compacted, budget)
     sanitized = sanitize_svg(trimmed)
+    compacted_sanitized = compact_svg_markup(sanitized)
+    if _fits_budget(compacted_sanitized, budget):
+        return compacted_sanitized
     if _fits_budget(sanitized, budget):
         return sanitized
 
     retrimmed = trim_svg_to_budget(sanitized, budget)
     ensured = ensure_valid_svg(retrimmed)
+    compacted_ensured = compact_svg_markup(ensured)
+    if _fits_budget(compacted_ensured, budget):
+        return compacted_ensured
     if _fits_budget(ensured, budget):
         return ensured
     return ensured if SVGConstraints().is_valid(ensured) else sanitize_svg("")
@@ -290,7 +436,7 @@ def image_to_svg_vtracer(
     Missing vtracer, conversion errors, and constraint failures all degrade to
     the existing OpenCV ``image_to_svg`` backend instead of raising.
     """
-    budget = max(1, min(int(byte_budget), _HARD_MAX_BYTES))
+    budget, low, target = _budget_window(byte_budget)
     fallback = lambda: _opencv_fallback(  # noqa: E731 - local fallback keeps call sites tidy
         image,
         byte_budget=budget,
@@ -304,7 +450,7 @@ def image_to_svg_vtracer(
         return fallback()
 
     try:
-        pil_image = _resize_canvas(_as_pil_rgb(image), canvas_size)
+        pil_image = _smooth_for_trace(_resize_canvas(_as_pil_rgb(image), canvas_size))
     except Exception:
         LOGGER.exception("failed to normalize raster for vtracer; falling back to OpenCV")
         return fallback()
@@ -316,23 +462,34 @@ def image_to_svg_vtracer(
         attempts.insert(0, override)
 
     last_error: Exception | None = None
+    best_svg: str | None = None
+    best_size: int | None = None
     for settings in attempts:
         try:
             raw_svg = _convert_with_vtracer(vtracer, pil_image, settings)
             finalized = finalize_svg(raw_svg, byte_budget=budget, canvas_size=canvas_size)
-            if _fits_budget(finalized, budget):
+            if not _fits_budget(finalized, budget):
                 LOGGER.info(
-                    "vtracer conversion succeeded bytes=%s settings=%s",
-                    len(finalized.encode("utf-8")),
-                    settings.get("max_colors"),
+                    "vtracer output missed constraints after sanitize; trying simpler settings"
                 )
-                return finalized
+                continue
+            size = len(finalized.encode("utf-8"))
+            if _is_better_candidate(size, best_size, low=low, target=target, hard=budget):
+                best_svg, best_size = finalized, size
             LOGGER.info(
-                "vtracer output missed constraints after sanitize; trying simpler settings"
+                "vtracer conversion candidate bytes=%s settings=%s",
+                size,
+                settings.get("max_colors"),
             )
+            if best_size is not None and low <= best_size <= budget:
+                if abs(best_size - target) <= 120 or best_size <= _TARGET_HIGH_BYTES:
+                    break
         except Exception as exc:  # noqa: BLE001 - any tracer failure should fall back
             last_error = exc
             LOGGER.exception("vtracer conversion failed; trying next settings or OpenCV fallback")
+
+    if best_svg is not None:
+        return best_svg
 
     if last_error is not None:
         LOGGER.warning("vtracer unavailable or failed (%s); falling back to OpenCV", last_error)
