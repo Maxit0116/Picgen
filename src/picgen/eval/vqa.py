@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import csv
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -14,8 +15,11 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from picgen.eval.ocr import find_paligemma_dir, missing_ocr_models
-from picgen.runtime.offline import enable_offline_mode, paligemma_disabled, resolve_weights_dir
+from picgen.eval.ocr import missing_ocr_models
+from picgen.eval.paligemma_loader import PALIGEMMA_CACHE as _VQA_CACHE
+from picgen.eval.paligemma_loader import load_paligemma, prepare_model_inputs, release_paligemma, unload_paligemma
+
+LOGGER = logging.getLogger("picgen.eval.vqa")
 
 COLOR_RGB = {
     "red": (214, 69, 69),
@@ -65,8 +69,6 @@ SHAPE_WORDS = {
 
 YES_WORDS = {"yes", "true", "y"}
 NO_WORDS = {"no", "false", "n"}
-
-_VQA_CACHE: dict[str, Any] = {}
 
 
 def _clip01(value: float) -> float:
@@ -370,36 +372,7 @@ def proxy_question_score(image: Image.Image | np.ndarray, item: dict[str, Any]) 
 
 
 def _load_paligemma(weights_dir: str | Path | None = None):
-    cache_key = f"{resolve_weights_dir(weights_dir)}|disabled={paligemma_disabled()}"
-    if cache_key in _VQA_CACHE:
-        return _VQA_CACHE[cache_key]
-    enable_offline_mode()
-    if paligemma_disabled():
-        _VQA_CACHE[cache_key] = None
-        return None
-    model_dir = find_paligemma_dir(weights_dir)
-    if model_dir is None:
-        _VQA_CACHE[cache_key] = None
-        return None
-    try:
-        import torch
-        from transformers import AutoProcessor, PaliGemmaForConditionalGeneration
-    except ImportError:
-        _VQA_CACHE[cache_key] = None
-        return None
-    try:
-        processor = AutoProcessor.from_pretrained(str(model_dir), local_files_only=True)
-        model = PaliGemmaForConditionalGeneration.from_pretrained(
-            str(model_dir),
-            local_files_only=True,
-        )
-        model.eval()
-        bundle = {"torch": torch, "processor": processor, "model": model}
-        _VQA_CACHE[cache_key] = bundle
-        return bundle
-    except Exception:
-        _VQA_CACHE[cache_key] = None
-        return None
+    return load_paligemma(weights_dir)
 
 
 def _format_prompt(question: str, choices: list[str]) -> str:
@@ -421,30 +394,35 @@ def paligemma_question_score(
     torch = bundle["torch"]
     processor = bundle["processor"]
     model = bundle["model"]
-    choices = [str(choice) for choice in (item.get("choices") or ["yes", "no"])]
-    answer = str(item.get("answer") or choices[0])
-    prompt = _format_prompt(str(item.get("question") or ""), choices)
-    inputs = processor(images=image.convert("RGB"), text=prompt, return_tensors="pt")
-    with torch.no_grad():
-        outputs = model(**inputs)
-        logits = outputs.logits[:, -1, :]
-    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-    letter_ids: list[int] = []
-    for index in range(len(choices)):
-        token_ids = processor.tokenizer.encode(letters[index], add_special_tokens=False)
-        if token_ids:
-            letter_ids.append(int(token_ids[0]))
-    if not letter_ids:
-        return None
-    selected = logits[0, letter_ids]
-    probabilities = torch.softmax(selected, dim=-1)
     try:
-        answer_index = [choice.lower() for choice in choices].index(answer.lower())
-    except ValueError:
-        answer_index = 0
-    if answer_index >= len(probabilities):
+        choices = [str(choice) for choice in (item.get("choices") or ["yes", "no"])]
+        answer = str(item.get("answer") or choices[0])
+        prompt = _format_prompt(str(item.get("question") or ""), choices)
+        inputs = processor(images=image.convert("RGB"), text=prompt, return_tensors="pt")
+        inputs = prepare_model_inputs(inputs, model, torch, dtype=bundle.get("dtype"))
+        with torch.no_grad():
+            outputs = model(**inputs)
+            logits = outputs.logits[:, -1, :]
+        letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        letter_ids: list[int] = []
+        for index in range(len(choices)):
+            token_ids = processor.tokenizer.encode(letters[index], add_special_tokens=False)
+            if token_ids:
+                letter_ids.append(int(token_ids[0]))
+        if not letter_ids:
+            return None
+        selected = logits[0, letter_ids]
+        probabilities = torch.softmax(selected, dim=-1)
+        try:
+            answer_index = [choice.lower() for choice in choices].index(answer.lower())
+        except ValueError:
+            answer_index = 0
+        if answer_index >= len(probabilities):
+            return None
+        return round(_clip01(float(probabilities[answer_index].item())), 6)
+    except Exception:
+        LOGGER.exception("PaliGemma VQA inference failed; falling back to proxy scores")
         return None
-    return round(_clip01(float(probabilities[answer_index].item())), 6)
 
 
 def missing_vqa_models(weights_dir: str | Path | None = None) -> list[str]:

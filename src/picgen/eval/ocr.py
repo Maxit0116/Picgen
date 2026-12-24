@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from pathlib import Path
 from typing import Any
@@ -10,12 +11,11 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from picgen.runtime.offline import (
-    candidate_weight_roots,
-    enable_offline_mode,
-    paligemma_disabled,
-    resolve_weights_dir,
-)
+from picgen.eval.paligemma_loader import PALIGEMMA_CACHE as _OCR_CACHE
+from picgen.eval.paligemma_loader import load_paligemma, prepare_model_inputs, release_paligemma, unload_paligemma
+from picgen.runtime.offline import candidate_weight_roots, paligemma_disabled
+
+LOGGER = logging.getLogger("picgen.eval.ocr")
 
 PALIGEMMA_DIR_NAMES = (
     "paligemma2-10b-mix-448",
@@ -24,8 +24,6 @@ PALIGEMMA_DIR_NAMES = (
     "paligemma",
     "google/paligemma-2/transformers/paligemma2-10b-mix-448",
 )
-
-_OCR_CACHE: dict[str, Any] = {}
 
 
 def ocr_penalty(detected_chars: int, free_chars: int = 4) -> float:
@@ -146,38 +144,7 @@ def heuristic_detect_chars(image: Image.Image | np.ndarray) -> int:
 
 
 def _load_paligemma(weights_dir: str | Path | None = None):
-    cache_key = f"{resolve_weights_dir(weights_dir)}|disabled={paligemma_disabled()}"
-    if cache_key in _OCR_CACHE:
-        return _OCR_CACHE[cache_key]
-
-    enable_offline_mode()
-    if paligemma_disabled():
-        _OCR_CACHE[cache_key] = None
-        return None
-    model_dir = find_paligemma_dir(weights_dir)
-    if model_dir is None:
-        _OCR_CACHE[cache_key] = None
-        return None
-    try:
-        import torch
-        from transformers import AutoProcessor, PaliGemmaForConditionalGeneration
-    except ImportError:
-        _OCR_CACHE[cache_key] = None
-        return None
-
-    try:
-        processor = AutoProcessor.from_pretrained(str(model_dir), local_files_only=True)
-        model = PaliGemmaForConditionalGeneration.from_pretrained(
-            str(model_dir),
-            local_files_only=True,
-        )
-        model.eval()
-        bundle = {"torch": torch, "processor": processor, "model": model}
-        _OCR_CACHE[cache_key] = bundle
-        return bundle
-    except Exception:
-        _OCR_CACHE[cache_key] = None
-        return None
+    return load_paligemma(weights_dir)
 
 
 def paligemma_ocr_text(
@@ -190,13 +157,23 @@ def paligemma_ocr_text(
     torch = bundle["torch"]
     processor = bundle["processor"]
     model = bundle["model"]
-    rgb = image.convert("RGB")
-    inputs = processor(text="ocr\n", images=rgb, return_tensors="pt")
-    input_len = inputs["input_ids"].shape[-1]
-    with torch.inference_mode():
-        outputs = model.generate(**inputs, max_new_tokens=32, do_sample=False)
-    decoded = processor.decode(outputs[0][input_len:], skip_special_tokens=True)
-    return decoded
+    try:
+        rgb = image.convert("RGB")
+        inputs = processor(text="ocr\n", images=rgb, return_tensors="pt")
+        inputs = prepare_model_inputs(inputs, model, torch, dtype=bundle.get("dtype"))
+        input_len = inputs["input_ids"].shape[-1]
+        with torch.inference_mode():
+            outputs = model.generate(**inputs, max_new_tokens=32, do_sample=False)
+        token_ids = outputs[0][input_len:]
+        if hasattr(token_ids, "detach"):
+            token_ids = token_ids.detach()
+        if hasattr(token_ids, "cpu"):
+            token_ids = token_ids.cpu()
+        decoded = processor.decode(token_ids, skip_special_tokens=True)
+        return decoded
+    except Exception:
+        LOGGER.exception("PaliGemma OCR inference failed; falling back to proxy scores")
+        return None
 
 
 def detect_text(
