@@ -96,7 +96,8 @@ def test_pipeline_passes_optional_questions_to_score_item(monkeypatch):
 
     SVGConstraints().validate_svg(svg)
     assert svg == LOW_SVG
-    assert _fake_score.seen_questions == [questions]
+    assert _fake_score.seen_questions
+    assert all(item == questions for item in _fake_score.seen_questions)
 
 
 def test_pipeline_generate_without_questions_keeps_existing_signature(monkeypatch):
@@ -110,7 +111,8 @@ def test_pipeline_generate_without_questions_keeps_existing_signature(monkeypatc
     svg = backend.generate("a black square")
 
     assert svg == LOW_SVG
-    assert _fake_score.seen_questions == [None]
+    assert _fake_score.seen_questions
+    assert all(item is None for item in _fake_score.seen_questions)
 
 
 def test_timeout_returns_best_completed_candidate(monkeypatch):

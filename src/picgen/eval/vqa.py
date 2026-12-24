@@ -383,6 +383,43 @@ def _format_prompt(question: str, choices: list[str]) -> str:
     return prompt
 
 
+def _inference_context(torch_module: Any):
+    """Prefer inference_mode; fall back to no_grad on older torch builds."""
+    inference_mode = getattr(torch_module, "inference_mode", None)
+    if callable(inference_mode):
+        return inference_mode()
+    return torch_module.no_grad()
+
+
+def _forward_last_token_logits(model: Any, inputs: Any) -> Any:
+    """Run a VQA forward pass that only materializes last-token logits when supported."""
+    try:
+        return model(**inputs, logits_to_keep=1)
+    except TypeError:
+        LOGGER.debug("PaliGemma forward does not accept logits_to_keep; using full-sequence logits")
+        return model(**inputs)
+
+
+def _last_token_logits(logits: Any) -> Any:
+    """Return the last-token logit row from full-sequence or already-sliced logits."""
+    ndim = getattr(logits, "ndim", None)
+    if ndim is None:
+        shape = getattr(logits, "shape", None)
+        ndim = len(shape) if shape is not None else 3
+    if int(ndim) >= 3:
+        return logits[:, -1, :]
+    return logits
+
+
+def _release_tensors(*values: Any) -> None:
+    for value in values:
+        if value is None:
+            continue
+        if isinstance(value, dict):
+            value.clear()
+        del value
+
+
 def paligemma_question_score(
     image: Image.Image,
     item: dict[str, Any],
@@ -394,15 +431,21 @@ def paligemma_question_score(
     torch = bundle["torch"]
     processor = bundle["processor"]
     model = bundle["model"]
+    inputs = None
+    outputs = None
+    logits = None
+    last_logits = None
+    selected = None
+    probabilities = None
     try:
         choices = [str(choice) for choice in (item.get("choices") or ["yes", "no"])]
         answer = str(item.get("answer") or choices[0])
         prompt = _format_prompt(str(item.get("question") or ""), choices)
         inputs = processor(images=image.convert("RGB"), text=prompt, return_tensors="pt")
         inputs = prepare_model_inputs(inputs, model, torch, dtype=bundle.get("dtype"))
-        with torch.no_grad():
-            outputs = model(**inputs)
-            logits = outputs.logits[:, -1, :]
+        with _inference_context(torch):
+            outputs = _forward_last_token_logits(model, inputs)
+            last_logits = _last_token_logits(outputs.logits)
         letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         letter_ids: list[int] = []
         for index in range(len(choices)):
@@ -411,7 +454,7 @@ def paligemma_question_score(
                 letter_ids.append(int(token_ids[0]))
         if not letter_ids:
             return None
-        selected = logits[0, letter_ids]
+        selected = last_logits[0, letter_ids]
         probabilities = torch.softmax(selected, dim=-1)
         try:
             answer_index = [choice.lower() for choice in choices].index(answer.lower())
@@ -423,6 +466,8 @@ def paligemma_question_score(
     except Exception:
         LOGGER.exception("PaliGemma VQA inference failed; falling back to proxy scores")
         return None
+    finally:
+        _release_tensors(outputs, logits, last_logits, selected, probabilities, inputs)
 
 
 def missing_vqa_models(weights_dir: str | Path | None = None) -> list[str]:

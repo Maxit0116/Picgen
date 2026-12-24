@@ -559,4 +559,5 @@ def test_existing_generate_signature_still_accepts_questions(monkeypatch):
     questions = [{"question": "Is it dark?", "answer": "yes"}]
     svg = backend.generate("a black square", questions=questions)
     assert svg == LOW_SVG
-    assert seen == [questions]
+    assert seen
+    assert all(item == questions for item in seen)

@@ -43,6 +43,7 @@ _DIFFUSION_BACKEND_KEYS = {
     "dual_vectorizer",
     "early_stop_score",
     "time_budget_seconds",
+    "paligemma_rerank",
     "resolution",
     "steps",
     "guidance_scale",
@@ -171,6 +172,10 @@ class _HybridLLMSVGAdapter:
             "llm_score": None,
             "category": category,
         }
+        if not self._owner._local_llm_weights_available():
+            self._owner.last_hybrid["reason"] = "missing_llm_weights"
+            LOGGER.info("hybrid_llm_svg skipped: local LLM weights are not on disk")
+            return diffusion_svg
         if not should_route_to_llm_svg(description, category):
             return diffusion_svg
 
@@ -279,6 +284,19 @@ class _HybridLLMSVGAdapter:
         source: str,
     ) -> dict[str, Any]:
         from picgen.eval.score import score_item
+        from picgen.generate import pipeline as pipeline_mod
+        from picgen.postprocess.metric_opt import score_generation_candidate
+
+        score_item_patched = pipeline_mod.score_item is not pipeline_mod._DEFAULT_SCORE_ITEM
+        if not self._owner.paligemma_rerank and not score_item_patched:
+            return score_generation_candidate(
+                svg,
+                description=description,
+                questions=questions,
+                item_id=f"hybrid-{source}",
+                weights_dir=self._owner.weights_dir,
+                preprocess_aware_rerank=self._owner.preprocess_aware_rerank,
+            )
 
         kwargs: dict[str, Any] = {
             "description": description,
@@ -316,6 +334,7 @@ class Model:
         time_budget_s: float | None = None,
         early_stop_score: float | None = None,
         hybrid_llm_svg: bool = False,
+        paligemma_rerank: bool = False,
         **backend_kwargs: Any,
     ) -> None:
         enable_offline_mode()
@@ -345,6 +364,7 @@ class Model:
             self.time_budget_s = backend_kwargs.get("time_budget_seconds")
         self.early_stop_score = backend_kwargs.pop("early_stop_score", early_stop_score)
         self.hybrid_llm_svg = bool(backend_kwargs.pop("hybrid_llm_svg", hybrid_llm_svg))
+        self.paligemma_rerank = bool(backend_kwargs.pop("paligemma_rerank", paligemma_rerank))
         self.backend_kwargs = backend_kwargs
         self._wire_metric_opt()
         self.backend_name = self._resolve_backend(backend)
@@ -372,6 +392,10 @@ class Model:
         if name == "vtracer":
             return "vtracer"
         raise ValueError(f"Unknown vectorizer: {vectorizer}")
+
+    def _local_llm_weights_available(self) -> bool:
+        """True only when a local causal-LM snapshot exists on disk."""
+        return bool(llm_svg_available(self.weights_dir))
 
     def _resolve_backend(self, backend: str) -> str:
         if backend == "auto":
@@ -403,6 +427,7 @@ class Model:
             kwargs["time_budget_seconds"] = self.time_budget_s
         if self.early_stop_score is not None:
             kwargs["early_stop_score"] = self.early_stop_score
+        kwargs["paligemma_rerank"] = self.paligemma_rerank
         return kwargs
 
     def _load_backend(self, backend: str):
