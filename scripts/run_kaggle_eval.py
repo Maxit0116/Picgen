@@ -1058,6 +1058,24 @@ def generate_system_svg(
                 model_kwargs["metric_opt"] = True
             model = Model(backend="diffusion", **model_kwargs)
 
+        if bool(getattr(args, "paligemma_rerank", False)):
+            preload_started = time.perf_counter()
+            paligemma_loaded = False
+            preloader = getattr(model, "preload_reranker", None)
+            try:
+                if callable(preloader):
+                    paligemma_loaded = bool(preloader())
+                else:
+                    bundle = load_paligemma(str(weights_dir))
+                    paligemma_loaded = isinstance(bundle, dict) and bundle.get("model") is not None
+            except Exception:
+                LOGGER.exception("PaliGemma reranker preload failed")
+            LOGGER.info(
+                "PaliGemma preload elapsed=%.3fs paligemma_loaded=%s",
+                time.perf_counter() - preload_started,
+                paligemma_loaded,
+            )
+
         items: list[dict[str, Any]] = []
         started = time.perf_counter()
         probe_real_rerank = should_require_real_paligemma_rerank(args)

@@ -348,6 +348,37 @@ class DiffusionSvgBackend:
         self._ocr_source = "none"
         self._scorer_search_roots: list[str] = []
 
+    def preload_reranker(self) -> bool:
+        """Load the shared PaliGemma singleton before per-item generation timeouts.
+
+        Cold-loading PaliGemma 2 10B can take several minutes. Doing that work
+        here keeps it outside ``Model.predict()``'s per-item timer. Unit tests
+        that patch ``score_item`` or run without local PaliGemma weights return
+        immediately.
+        """
+        if not self.paligemma_rerank:
+            return False
+        if self._score_item_overridden():
+            return False
+        try:
+            from picgen.eval.paligemma_loader import load_paligemma, paligemma_is_loaded
+        except Exception:
+            LOGGER.debug("PaliGemma reranker preload skipped", exc_info=True)
+            return False
+        if paligemma_is_loaded():
+            self._paligemma_loaded = True
+            return True
+        weights_dir = self._scorer_weights_dir()
+        try:
+            bundle = load_paligemma(None if weights_dir is None else str(weights_dir))
+        except Exception:
+            LOGGER.debug("PaliGemma reranker preload skipped", exc_info=True)
+            self._paligemma_loaded = False
+            return False
+        loaded = _paligemma_bundle_loaded(bundle) or paligemma_is_loaded()
+        self._paligemma_loaded = bool(loaded)
+        return bool(loaded)
+
     def release(self) -> None:
         """Free the diffusion pipeline and cached GPU memory."""
         self.unload()

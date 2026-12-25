@@ -79,6 +79,11 @@ class _FakeGenerator:
 
     def __init__(self, stats):
         self.last_rerank_stats = stats
+        self.preload_calls = 0
+
+    def preload_reranker(self):
+        self.preload_calls += 1
+        return True
 
     def predict(self, description, questions=None):
         return (
@@ -272,6 +277,68 @@ def test_generate_system_svg_persists_rerank_stats_and_fails_fast(tmp_path: Path
     assert captured["kwargs"].get("paligemma_rerank") is True
     if run_kaggle_eval.generator_supports_require_paligemma_rerank():
         assert captured["kwargs"].get("require_paligemma_rerank") is True
+
+
+def test_generate_system_svg_preloads_reranker_before_prompt_loop(tmp_path: Path, monkeypatch):
+    order: list[str] = []
+    holder: dict[str, _FakeGenerator] = {}
+
+    class TrackingGenerator(_FakeGenerator):
+        def preload_reranker(self):
+            order.append("preload")
+            return super().preload_reranker()
+
+        def predict(self, description, questions=None):
+            order.append("predict")
+            return super().predict(description, questions=questions)
+
+    def fake_model(*_args, **_kwargs):
+        generator = TrackingGenerator(
+            {"paligemma_loaded": True, "clip_loaded": True, "ocr_source": "paligemma"}
+        )
+        holder["model"] = generator
+        return generator
+
+    monkeypatch.setattr(run_kaggle_eval, "Model", fake_model)
+    args = run_kaggle_eval.parse_args(
+        ["--paligemma-rerank", "--require-real-scores", "--systems", "template"]
+    )
+    rows = [
+        {"id": "p0", "description": "a red circle", "category": "abstract"},
+        {"id": "p1", "description": "a blue square", "category": "abstract"},
+    ]
+    run_kaggle_eval.generate_system_svg(
+        rows,
+        tmp_path / "gen",
+        system="template",
+        args=args,
+        weights_dir=tmp_path,
+        questions_by_id={},
+    )
+    assert order == ["preload", "predict", "predict"]
+    assert holder["model"].preload_calls == 1
+
+
+def test_generate_system_svg_skips_preload_when_paligemma_rerank_is_off(tmp_path: Path, monkeypatch):
+    holder: dict[str, _FakeGenerator] = {}
+
+    def fake_model(*_args, **_kwargs):
+        generator = _FakeGenerator({"paligemma_loaded": False, "ocr_source": "heuristic"})
+        holder["model"] = generator
+        return generator
+
+    monkeypatch.setattr(run_kaggle_eval, "Model", fake_model)
+    args = run_kaggle_eval.parse_args(["--systems", "template"])
+    rows = [{"id": "p0", "description": "a red circle", "category": "abstract"}]
+    run_kaggle_eval.generate_system_svg(
+        rows,
+        tmp_path / "gen",
+        system="template",
+        args=args,
+        weights_dir=tmp_path,
+        questions_by_id={},
+    )
+    assert holder["model"].preload_calls == 0
 
 
 def test_generate_system_svg_writes_last_rerank_stats(tmp_path: Path, monkeypatch):

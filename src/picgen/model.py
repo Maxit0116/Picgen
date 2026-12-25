@@ -394,6 +394,25 @@ class Model:
         self.last_fallback_reason = ""
         self.last_hybrid: dict[str, Any] | None = None
 
+    def preload_reranker(self) -> bool:
+        """Load PaliGemma once before the per-item predict timeout.
+
+        ``__init__`` stays cheap: weights are loaded only when rerank is enabled
+        and a caller asks to preload. Missing weights and patched unit-test
+        scorers return immediately.
+        """
+        if not self.paligemma_rerank:
+            return False
+        inner = _unwrap_backend(self._backend)
+        preloader = getattr(inner, "preload_reranker", None)
+        if not callable(preloader):
+            return False
+        try:
+            return bool(preloader())
+        except Exception:
+            LOGGER.debug("PaliGemma reranker preload skipped", exc_info=True)
+            return False
+
     def _wire_metric_opt(self) -> None:
         metric_opt = self.backend_kwargs.get("metric_opt")
         if metric_opt is True:
@@ -488,6 +507,10 @@ class Model:
             return ensure_valid_svg(svg)
 
         try:
+            if self.paligemma_rerank:
+                # Cold-load PaliGemma 2 10B outside the per-item timer. The
+                # singleton is reused by later generate() / Stage 2 scoring.
+                self.preload_reranker()
             svg, failed = run_with_timeout(_run, self.timeout_seconds, DEFAULT_SVG)
             if failed:
                 fallback = True
