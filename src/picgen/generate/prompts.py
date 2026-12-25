@@ -251,6 +251,14 @@ _CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+# SD-Turbo at guidance 0 needs the isolation phrase twice on garment prompts.
+# Round 0 appended this combined suffix even after the fashion category extras.
+FASHION_ISOLATION_HINT = "isolated garment only, product shot, empty background"
+PROMPT_WORD_BUDGET = 55
+# Dropped only when a restored 2× fashion prompt would otherwise exceed the
+# 55-word CLIP-safe budget (official checkered-pants is the known case).
+_BUDGET_DROPPABLE_EXTRAS = ("centered clothing item",)
+
 # Concise Round 0 extras: high-signal category / composition directives that
 # must survive CLIP's 77-token window together with STYLE_SUFFIX.
 _CATEGORY_PROMPT_EXTRAS: dict[str, tuple[str, ...]] = {
@@ -390,21 +398,37 @@ def build_prompt(description: str, category: str | None = None) -> str:
     if routed in _CATEGORY_PROMPT_EXTRAS:
         extras.extend(_CATEGORY_PROMPT_EXTRAS[routed])
     if any(word in lowered for word in _CLOTHING_WORDS):
-        already = ", ".join(extras)
-        if "isolated garment only" not in already:
-            extras.append("isolated garment only, product shot, empty background")
+        extras.append(FASHION_ISOLATION_HINT)
     if "plain" in lowered:
         extras.append("wide empty landscape, open horizon")
     if "checkered" in lowered or "checker" in lowered:
         extras.append("the garment itself has a checker pattern")
     # Keep insertion order while dropping duplicate hint fragments.
+    # The combined fashion suffix is a distinct string from the category
+    # extras, so Round 0 isolation emphasis is preserved twice.
     deduped: list[str] = []
     seen: set[str] = set()
     for item in extras:
         if item not in seen:
             deduped.append(item)
             seen.add(item)
-    return f"{text}, {', '.join(deduped)}"
+    return _fit_prompt_word_budget(text, deduped)
+
+
+def _fit_prompt_word_budget(text: str, extras: list[str]) -> str:
+    """Join extras and drop lower-priority fragments if the prompt exceeds 55 words."""
+    prompt = f"{text}, {', '.join(extras)}"
+    if len(prompt.split()) <= PROMPT_WORD_BUDGET:
+        return prompt
+    trimmed = list(extras)
+    for droppable in _BUDGET_DROPPABLE_EXTRAS:
+        if droppable not in trimmed:
+            continue
+        trimmed.remove(droppable)
+        prompt = f"{text}, {', '.join(trimmed)}"
+        if len(prompt.split()) <= PROMPT_WORD_BUDGET:
+            return prompt
+    return prompt
 
 
 def build_negative_prompt(category: str | None = None) -> str:
