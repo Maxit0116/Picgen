@@ -14,7 +14,7 @@ from PIL import Image
 from picgen.svg.constraints import SVGConstraints
 from picgen.svg.sanitize import ensure_valid_svg, sanitize_svg
 from picgen.vectorize.quantize import ImageLike
-from picgen.vectorize.artifacts import estimate_text_artifact_risk, suppress_text_overlays
+from picgen.vectorize.artifacts import estimate_text_artifact_risk
 from picgen.vectorize.to_svg import compact_hex_color, compact_path_d, image_to_svg
 
 LOGGER = logging.getLogger("picgen.vectorize.vtracer")
@@ -23,8 +23,8 @@ _DEFAULT_CANVAS = 384
 _HARD_MAX_BYTES = 10000
 _DEFAULT_BYTE_BUDGET = 10000
 _TARGET_BYTES = 9000
-_TARGET_LOW_BYTES = 7800
-_TARGET_HIGH_BYTES = 9600
+_TARGET_LOW_BYTES = 8500
+_TARGET_HIGH_BYTES = 9800
 _SVG_NS = "http://www.w3.org/2000/svg"
 _COLOR_ATTRS = ("fill", "stroke", "stop-color", "flood-color", "lighting-color", "color")
 _WHITESPACE_RE = re.compile(r">\s+<")
@@ -123,19 +123,8 @@ def _resize_canvas(image: Image.Image, canvas_size: int) -> Image.Image:
 
 
 def _smooth_for_trace(image: Image.Image) -> Image.Image:
-    """Apply the same edge-preserving cleanup used by the OpenCV quantizer."""
-    import cv2
-
-    array = np.asarray(image.convert("RGB"), dtype=np.uint8)
-    if min(array.shape[:2]) < 3:
-        return image
-    smoothed = cv2.bilateralFilter(array, 7, 48.0, 7.0)
-    smoothed = cv2.medianBlur(smoothed, 3)
-    from picgen.vectorize.quantize import _restore_bright_specks
-
-    restored = _restore_bright_specks(array, smoothed)
-    cleaned = suppress_text_overlays(restored)
-    return Image.fromarray(cleaned, mode="RGB")
+    """Keep the raster faithful; overlay suppression stays opt-in elsewhere."""
+    return image.convert("RGB")
 
 
 def _png_bytes(image: Image.Image) -> bytes:

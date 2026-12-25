@@ -7,6 +7,7 @@ import pytest
 from PIL import Image, ImageDraw
 
 from picgen.svg.constraints import SVGConstraints
+from picgen.svg.render import svg_to_png
 from picgen.vectorize.contour import extract_polygons
 from picgen.vectorize.quantize import quantize_image
 from picgen.vectorize.to_svg import (
@@ -282,3 +283,68 @@ def test_real_vtracer_backend_when_installed():
     _assert_legal_svg(svg)
     again = image_to_svg_vtracer(_complex_scene())
     assert svg == again
+
+
+def _checker_garment() -> Image.Image:
+    image = Image.new("RGB", (384, 384), (214, 196, 168))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((90, 60, 294, 340), fill=(46, 78, 122))
+    for y in range(180, 250, 10):
+        for x in range(120, 190, 10):
+            fill = (196, 72, 54) if ((x // 10) + (y // 10)) % 2 == 0 else (232, 226, 210)
+            draw.rectangle((x, y, x + 9, y + 9), fill=fill)
+    draw.rectangle((248, 96, 262, 268), fill=(28, 28, 32))
+    for cy in (110, 150, 190, 230):
+        draw.ellipse((244, cy - 8, 260, cy + 8), fill=(212, 176, 64))
+    return image
+
+
+def test_default_quantize_keeps_cleanup_opt_in():
+    scene = _complex_scene()
+    default_labels, default_palette = quantize_image(scene, n_colors=8, working_size=384)
+    cleaned_labels, cleaned_palette = quantize_image(
+        scene,
+        n_colors=8,
+        working_size=384,
+        smooth=True,
+        cleanup=True,
+    )
+    assert default_palette
+    assert cleaned_palette
+    assert len(default_palette) >= len(cleaned_palette)
+    assert default_labels.shape == cleaned_labels.shape
+
+
+def test_default_path_keeps_checker_and_dark_accents():
+    garment = _checker_garment()
+    svg = image_to_svg(garment)
+    _assert_legal_svg(svg)
+    rendered = np.asarray(svg_to_png(svg), dtype=np.int16)
+    red = rendered[185, 125]
+    cream = rendered[185, 135]
+    strap = rendered[200, 255]
+    button = rendered[150, 252]
+    assert int(red[0]) > int(red[1]) + 20
+    assert int(cream.mean()) > int(red.mean())
+    assert int(strap.mean()) < 80
+    assert int(button[0]) > int(button[2]) + 20
+    assert len(svg.encode("utf-8")) <= _HARD_LIMIT
+
+
+def test_image_to_svg_default_path_is_fast_and_detailed():
+    import time
+
+    scene = _complex_scene()
+    image_to_svg(scene)
+    started = time.perf_counter()
+    svg = image_to_svg(scene)
+    elapsed = time.perf_counter() - started
+    _assert_legal_svg(svg)
+    assert elapsed < 1.5
+    labels, palette = quantize_image(scene, n_colors=6, working_size=384)
+    polygons = extract_polygons(labels, palette)
+    assert len(polygons) >= 8
+    assert "#" in svg
+    # Compact hex and relative path commands from the Round 2–3 minifier.
+    assert 'fill="#' in svg
+    assert "h" in svg or "v" in svg or "l" in svg

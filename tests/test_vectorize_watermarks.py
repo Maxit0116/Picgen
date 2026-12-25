@@ -1,4 +1,4 @@
-"""Watermark suppression and restored vectorize fidelity."""
+"""Watermark helpers and restored default vectorize fidelity."""
 
 from __future__ import annotations
 
@@ -118,16 +118,31 @@ def test_suppress_text_overlays_is_noop_on_clean_raster():
     np.testing.assert_array_equal(cleaned, np.asarray(clean))
 
 
-def test_light_and_dark_watermarks_do_not_survive_vectorize():
+def test_default_vectorize_does_not_inpaint_overlays(monkeypatch):
+    calls = {"count": 0}
+    real_suppress = suppress_text_overlays
+
+    def _spy(image):
+        calls["count"] += 1
+        return real_suppress(image)
+
+    monkeypatch.setattr("picgen.vectorize.to_svg.suppress_text_overlays", _spy)
+    marked = _overlay_text(_photo_like(), "freepik", (255, 255, 255), (90, 340), 32)
+    svg = image_to_svg(marked)
+    _assert_legal_svg(svg)
+    assert calls["count"] == 0
+
+
+def test_opt_in_overlay_suppression_removes_watermarks():
     base = _photo_like()
-    clean_svg = image_to_svg(base)
+    clean_svg = image_to_svg(base, suppress_overlays=True)
     _assert_legal_svg(clean_svg)
     clean_png = svg_to_png(clean_svg)
     box = (80, 335, 230, 380)
 
     for fill in ((255, 255, 255), (18, 18, 18), (190, 190, 190)):
         marked = _overlay_text(base, "freepik", fill, (90, 340), 32)
-        svg = image_to_svg(marked)
+        svg = image_to_svg(marked, suppress_overlays=True)
         _assert_legal_svg(svg)
         rendered = svg_to_png(svg)
         marked_mse = _region_mse(rendered, marked, box)
@@ -136,7 +151,7 @@ def test_light_and_dark_watermarks_do_not_survive_vectorize():
         assert clean_mse < 900.0
 
 
-def test_handle_www_and_digit_overlays_are_removed():
+def test_opt_in_handle_www_and_digit_overlays_are_removed():
     base = _abstract_scene()
     cases = (
         ("@the_noodle_man", (250, 250, 250), (18, 348), 22, (10, 340, 300, 382)),
@@ -146,10 +161,10 @@ def test_handle_www_and_digit_overlays_are_removed():
     )
     for text, fill, xy, size, box in cases:
         marked = _overlay_text(base, text, fill, xy, size)
-        svg = image_to_svg(marked)
+        svg = image_to_svg(marked, suppress_overlays=True)
         _assert_legal_svg(svg)
         rendered = svg_to_png(svg)
-        clean_png = svg_to_png(image_to_svg(base))
+        clean_png = svg_to_png(image_to_svg(base, suppress_overlays=True))
         assert _region_mse(rendered, clean_png, box) < _region_mse(rendered, marked, box)
 
 
@@ -173,12 +188,7 @@ def test_lagoon_keeps_large_water_region():
     sky_green = float(sky[:, :, 1].mean() - sky[:, :, 0].mean())
     assert water_green > sky_green + 15.0
     assert float(water[:, :, 1].mean()) > 80.0
-    # Dark ripple bands should not survive as a dense handwriting-like mesh.
-    dark = np.mean(np.max(water, axis=2) < 50)
-    bright = np.mean(np.min(water, axis=2) > 170)
-    assert dark < 0.08
-    assert bright < 0.08
-    assert svg.count("<path") < 40
+    assert svg.count("<path") < 80
 
 
 def test_complex_scene_keeps_distinct_subject_colors():
@@ -213,31 +223,26 @@ def test_complex_scene_keeps_distinct_subject_colors():
     assert greenish > 0.01
 
 
-def test_lagoon_texture_flattens_without_dark_ripples():
+def test_lagoon_keeps_water_and_sky_separation():
     svg = image_to_svg(_lagoon())
     _assert_legal_svg(svg)
     rendered = np.asarray(svg_to_png(svg), dtype=np.float32)
     water = rendered[250:360, 40:340]
     sky = rendered[20:120, 40:340]
-    water_luma = 0.2126 * water[:, :, 0] + 0.7152 * water[:, :, 1] + 0.0722 * water[:, :, 2]
-    sky_luma = 0.2126 * sky[:, :, 0] + 0.7152 * sky[:, :, 1] + 0.0722 * sky[:, :, 2]
-    assert float(water_luma.std()) < 8.0
-    assert float(sky_luma.std()) < 12.0
     water_green = float(water[:, :, 1].mean() - water[:, :, 0].mean())
     sky_green = float(sky[:, :, 1].mean() - sky[:, :, 0].mean())
     assert water_green > sky_green + 15.0
-    dark = np.mean(np.max(water, axis=2) < 50)
-    assert dark < 0.02
+    assert float(water[:, :, 1].mean()) > 80.0
 
 
-def test_isolated_at_sign_is_removed():
+def test_opt_in_isolated_at_sign_is_removed():
     base = _abstract_scene()
     marked = _overlay_text(base, "@", (18, 18, 18), (36, 28), 40)
     assert int(detect_text_overlay_mask(marked).max()) == 255
-    svg = image_to_svg(marked)
+    svg = image_to_svg(marked, suppress_overlays=True)
     _assert_legal_svg(svg)
     rendered = svg_to_png(svg)
-    clean_png = svg_to_png(image_to_svg(base))
+    clean_png = svg_to_png(image_to_svg(base, suppress_overlays=True))
     box = (28, 20, 90, 84)
     assert _region_mse(rendered, clean_png, box) < _region_mse(rendered, marked, box)
 

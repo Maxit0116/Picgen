@@ -12,7 +12,7 @@ from picgen.vectorize.quantize import RGB
 
 Ring: TypeAlias = tuple[tuple[int, int], ...]
 
-_DEFAULT_MIN_AREA_RATIO = 0.00105
+_DEFAULT_MIN_AREA_RATIO = 0.00035
 _MIN_BBOX_SIDE = 4
 _MIN_SPECKLE_SIDE = 6
 _DARK_LUMA = 86.0
@@ -49,16 +49,22 @@ def _simplify(contour: np.ndarray, epsilon_ratio: float) -> np.ndarray | None:
     return approx
 
 
-def _denoise_mask(mask: np.ndarray, *, close_size: int = 3) -> np.ndarray:
-    """Drop isolated speckles, then close pinholes along subject edges."""
+def _denoise_mask(mask: np.ndarray, *, close_size: int = 3, open_first: bool = False) -> np.ndarray:
+    """Close pinholes, then drop isolated speckles.
+
+    Round 0 closed first with a 3x3 ellipse. The optional ``open_first`` path
+    keeps the Round 2–3 speckle-first morphology for callers that opt in.
+    """
     open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     close_kernel = cv2.getStructuringElement(
         cv2.MORPH_ELLIPSE,
         (max(3, int(close_size)), max(3, int(close_size))),
     )
-    opened = cv2.morphologyEx(mask, cv2.MORPH_OPEN, open_kernel, iterations=1)
-    closed = cv2.morphologyEx(opened, cv2.MORPH_CLOSE, close_kernel, iterations=1)
-    return closed
+    if open_first:
+        opened = cv2.morphologyEx(mask, cv2.MORPH_OPEN, open_kernel, iterations=1)
+        return cv2.morphologyEx(opened, cv2.MORPH_CLOSE, close_kernel, iterations=1)
+    closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel, iterations=1)
+    return cv2.morphologyEx(closed, cv2.MORPH_OPEN, open_kernel, iterations=1)
 
 
 def _luminance(color: RGB) -> float:
@@ -143,6 +149,16 @@ def absorb_dark_fragments(labels: np.ndarray, palette: Sequence[RGB]) -> np.ndar
     return output
 
 
+def _is_compact_highlight(contour: np.ndarray, area: float, color: RGB) -> bool:
+    """Keep tiny star-like highlights that sit below the default area floor."""
+    if _luminance(color) < 180.0 or area < 8.0:
+        return False
+    _x, _y, width, height = cv2.boundingRect(contour)
+    if width < 3 or height < 3:
+        return False
+    return (area / float(max(1, width * height))) >= 0.45
+
+
 def _is_dark_squiggle_box(area: float, width: int, height: int, canvas_area: float) -> bool:
     if area >= canvas_area * 0.035:
         return False
@@ -162,35 +178,44 @@ def extract_polygons(
     palette: Sequence[RGB],
     *,
     min_area: float | None = None,
-    epsilon_ratio: float = 0.012,
+    epsilon_ratio: float = 0.008,
     denoise: bool = True,
+    filter_artifacts: bool = False,
 ) -> list[Polygon]:
     """Trace each palette color into simplified polygons.
 
     Tiny regions below ``min_area`` are dropped. Outer rings may include hole
     rings so concave or annular regions stay filled correctly.
+
+    The default path matches Round 0: ``min_area = 0.00035 * canvas_area``,
+    ``epsilon_ratio = 0.008``, and a 3x3 close/open denoise. Pass
+    ``filter_artifacts=True`` to opt into dark-fragment absorption and the
+    stricter Round 2–3 contour filters.
     """
     if labels.ndim != 2:
         raise ValueError("labels must be a 2-D array")
     if not palette:
         return []
 
-    if denoise:
+    if denoise and filter_artifacts:
         labels = absorb_dark_fragments(labels, palette)
 
     height, width = labels.shape
     canvas_area = float(height * width)
     area_floor = canvas_area * _DEFAULT_MIN_AREA_RATIO if min_area is None else float(min_area)
-    hole_floor = max(8.0, area_floor * 0.6)
+    hole_floor = max(4.0, area_floor * 0.5) if not filter_artifacts else max(8.0, area_floor * 0.6)
 
     polygons: list[Polygon] = []
     for color_index, color in enumerate(palette):
         mask = np.where(labels == color_index, 255, 0).astype(np.uint8)
         if denoise:
-            # Reconnect fragmented subject fills, but keep dark masks tight so
-            # ripple bands and signature-like strokes do not merge.
-            close_size = 3 if _luminance(color) <= _DARK_LUMA else 5
-            mask = _denoise_mask(mask, close_size=close_size)
+            if filter_artifacts:
+                # Reconnect fragmented subject fills, but keep dark masks tight so
+                # ripple bands and signature-like strokes do not merge.
+                close_size = 3 if _luminance(color) <= _DARK_LUMA else 5
+                mask = _denoise_mask(mask, close_size=close_size, open_first=True)
+            else:
+                mask = _denoise_mask(mask, close_size=3, open_first=False)
         if int(mask.max()) == 0:
             continue
 
@@ -205,13 +230,16 @@ def extract_polygons(
                 continue
 
             area = float(cv2.contourArea(contour))
-            if _is_negligible_contour(
-                contour,
-                area,
-                area_floor,
-                color=color,
-                canvas_area=canvas_area,
-            ):
+            if filter_artifacts:
+                if _is_negligible_contour(
+                    contour,
+                    area,
+                    area_floor,
+                    color=color,
+                    canvas_area=canvas_area,
+                ):
+                    continue
+            elif area < area_floor and not _is_compact_highlight(contour, area, color):
                 continue
 
             simplified = _simplify(contour, epsilon_ratio)
@@ -228,13 +256,16 @@ def extract_polygons(
             while child != -1:
                 hole_contour = contours[child]
                 hole_area = float(cv2.contourArea(hole_contour))
-                if hole_area >= hole_floor and not _is_negligible_contour(
-                    hole_contour,
-                    hole_area,
-                    hole_floor,
-                    color=color,
-                    canvas_area=canvas_area,
-                ):
+                keep_hole = hole_area >= hole_floor
+                if keep_hole and filter_artifacts:
+                    keep_hole = not _is_negligible_contour(
+                        hole_contour,
+                        hole_area,
+                        hole_floor,
+                        color=color,
+                        canvas_area=canvas_area,
+                    )
+                if keep_hole:
                     hole_approx = _simplify(hole_contour, epsilon_ratio)
                     if hole_approx is not None:
                         hole_ring = _ring_from_contour(hole_approx)

@@ -21,8 +21,9 @@ _DEFAULT_CANVAS = 384
 _HARD_MAX_BYTES = 10000
 _DEFAULT_MAX_BYTES = 10000
 _TARGET_BYTES = 9000
-_TARGET_LOW_BYTES = 7800
-_TARGET_HIGH_BYTES = 9600
+_TARGET_LOW_BYTES = 8500
+_TARGET_HIGH_BYTES = 9800
+_EPSILON_DEFAULT = 0.008
 _EPSILON_FINE = 0.0056
 _EPSILON_MID = 0.011
 _EPSILON_COARSE = 0.028
@@ -477,6 +478,7 @@ def polygons_to_svg(
     *,
     max_bytes: int = _DEFAULT_MAX_BYTES,
     canvas_size: int = _DEFAULT_CANVAS,
+    drop_dark_squiggles: bool = False,
 ) -> str:
     """Assemble a compact SVG, adding scored shapes until the byte budget is full."""
     if canvas_size <= 0:
@@ -489,7 +491,6 @@ def polygons_to_svg(
     groups: list[tuple[str, str, list[str]]] = []
     used = _svg_size(_svg_document(canvas_size, bg, []))
     constraints = SVGConstraints()
-    soft_limit = _soft_pack_limit(budget)
 
     def _render() -> str:
         elements = [
@@ -500,29 +501,23 @@ def polygons_to_svg(
     for polygon in ranked:
         if _is_full_canvas_background(polygon, bg, canvas_size):
             continue
-        if is_dark_squiggle_polygon(polygon, canvas_size):
-            continue
-        structural = _is_structural_polygon(polygon, canvas_size)
-        if used >= soft_limit and polygon.area < float(canvas_size * canvas_size) * 0.018:
-            continue
-        if not structural and used >= soft_limit:
+        if drop_dark_squiggles and is_dark_squiggle_polygon(polygon, canvas_size):
             continue
         path_d = _polygon_path_data(polygon)
         if not path_d:
             continue
         fill = rgb_to_hex(polygon.color)
         rule = "evenodd" if polygon.holes else ""
-        limit = budget if structural else min(budget, soft_limit)
         if groups and groups[-1][0] == fill and groups[-1][1] == rule:
             cost = len(path_d.encode("utf-8"))
-            if used + cost > limit:
+            if used + cost > budget:
                 continue
             groups[-1][2].append(path_d)
             used += cost
         else:
             element = _path_element(path_d, fill, rule)
             cost = len(element.encode("utf-8"))
-            if used + cost > limit:
+            if used + cost > budget:
                 continue
             groups.append((fill, rule, [path_d]))
             used += cost
@@ -549,6 +544,7 @@ def select_polygons_for_svg(
     *,
     max_bytes: int = _DEFAULT_MAX_BYTES,
     canvas_size: int = _DEFAULT_CANVAS,
+    drop_dark_squiggles: bool = False,
 ) -> list[Polygon]:
     """Return the polygons that ``polygons_to_svg`` would keep, in paint order."""
     budget = _hard_budget(max_bytes)
@@ -558,28 +554,21 @@ def select_polygons_for_svg(
     used = _svg_size(_svg_document(canvas_size, bg, []))
     last_fill = ""
     last_rule = ""
-    soft_limit = _soft_pack_limit(budget)
     for polygon in ranked:
         if _is_full_canvas_background(polygon, bg, canvas_size):
             continue
-        if is_dark_squiggle_polygon(polygon, canvas_size):
-            continue
-        structural = _is_structural_polygon(polygon, canvas_size)
-        if used >= soft_limit and polygon.area < float(canvas_size * canvas_size) * 0.018:
-            continue
-        if not structural and used >= soft_limit:
+        if drop_dark_squiggles and is_dark_squiggle_polygon(polygon, canvas_size):
             continue
         path_d = _polygon_path_data(polygon)
         if not path_d:
             continue
         fill = rgb_to_hex(polygon.color)
         rule = "evenodd" if polygon.holes else ""
-        limit = budget if structural else min(budget, soft_limit)
         if selected and fill == last_fill and rule == last_rule:
             cost = len(path_d.encode("utf-8"))
         else:
             cost = len(_path_element(path_d, fill, rule).encode("utf-8"))
-        if used + cost > limit:
+        if used + cost > budget:
             continue
         selected.append(polygon)
         used += cost
@@ -747,6 +736,30 @@ def _search_svg_for_palette(
     return best_svg, best_metrics
 
 
+def _render_svg(
+    labels: np.ndarray,
+    palette: Sequence[RGB],
+    *,
+    budget: int,
+    canvas_size: int,
+    epsilon_ratio: float,
+) -> str:
+    polygons = extract_polygons(labels, palette, epsilon_ratio=epsilon_ratio)
+    return strip_stroke_attributes(
+        polygons_to_svg(
+            polygons,
+            labels,
+            palette,
+            max_bytes=budget,
+            canvas_size=canvas_size,
+        )
+    )
+
+
+def _svg_is_legal(svg: str, budget: int) -> bool:
+    return bool(svg) and len(svg.encode("utf-8")) <= budget and SVGConstraints().is_valid(svg)
+
+
 def image_to_svg(
     image: ImageLike,
     n_colors: int = 6,
@@ -754,60 +767,74 @@ def image_to_svg(
     canvas_size: int = _DEFAULT_CANVAS,
     *,
     target_bytes: int | None = None,
+    suppress_overlays: bool = False,
 ) -> str:
-    """Convert a raster image into a constraint-valid SVG string."""
-    budget, low, target = _budget_window(max_bytes, target_bytes)
-    best_svg: str | None = None
-    best_metrics: dict[str, float] | None = None
-    cleaned = suppress_text_overlays(image)
-    reference = _as_canvas_rgb(cleaned, canvas_size)
+    """Convert a raster image into a constraint-valid SVG string.
 
-    for colors in _color_search_order(n_colors):
-        labels, palette = quantize_image(cleaned, n_colors=colors, working_size=canvas_size)
-        svg, metrics = _search_svg_for_palette(
+    Default vectorization follows the Round 0 single-pass geometry path and
+    keeps Round 2–3 lossless SVG minification. Overlay inpainting is opt-in
+    via ``suppress_overlays=True``. At most one fallback pass runs when the
+    first SVG is over budget or clearly under-utilizing the byte window.
+    """
+    budget, low, _target = _budget_window(max_bytes, target_bytes)
+    source: ImageLike = suppress_text_overlays(image) if suppress_overlays else image
+    labels, palette = quantize_image(source, n_colors=n_colors, working_size=canvas_size)
+    svg = _render_svg(
+        labels,
+        palette,
+        budget=budget,
+        canvas_size=canvas_size,
+        epsilon_ratio=_EPSILON_DEFAULT,
+    )
+    size = _svg_size(svg) if svg else 0
+
+    if not _svg_is_legal(svg, budget) or size > budget:
+        svg = _render_svg(
             labels,
             palette,
             budget=budget,
             canvas_size=canvas_size,
-            low=low,
-            target=target,
-            reference=reference,
+            epsilon_ratio=_EPSILON_COARSE,
         )
-        if _is_better_search_candidate(
-            metrics,
-            best_metrics,
-            low=low,
-            target=target,
-            hard=budget,
-        ):
-            best_svg, best_metrics = svg, metrics
+    elif size < low:
+        base_colors = max(1, int(n_colors))
+        richer_colors = _MAX_SEARCH_COLORS if base_colors < _MAX_SEARCH_COLORS else base_colors
+        if richer_colors != base_colors:
+            rich_labels, rich_palette = quantize_image(
+                source,
+                n_colors=richer_colors,
+                working_size=canvas_size,
+            )
+            refined = _render_svg(
+                rich_labels,
+                rich_palette,
+                budget=budget,
+                canvas_size=canvas_size,
+                epsilon_ratio=_EPSILON_FINE,
+            )
+        else:
+            refined = _render_svg(
+                labels,
+                palette,
+                budget=budget,
+                canvas_size=canvas_size,
+                epsilon_ratio=_EPSILON_FINE,
+            )
+        if _svg_is_legal(refined, budget) and _svg_size(refined) > size:
+            svg = refined
+            if richer_colors != base_colors:
+                labels, palette = rich_labels, rich_palette
 
-    if best_svg is None:
-        labels, palette = quantize_image(cleaned, n_colors=n_colors, working_size=canvas_size)
-        polygons = extract_polygons(labels, palette)
-        best_svg = polygons_to_svg(
-            polygons,
-            labels,
-            palette,
-            max_bytes=budget,
-            canvas_size=canvas_size,
-        )
+    if _svg_is_legal(svg, budget):
+        return svg
 
-    best_svg = strip_stroke_attributes(best_svg)
-    encoded = best_svg.encode("utf-8")
-    if len(encoded) <= budget and SVGConstraints().is_valid(best_svg):
-        return best_svg
-
-    labels, palette = quantize_image(cleaned, n_colors=max(1, n_colors), working_size=canvas_size)
-    fallback = strip_stroke_attributes(
-        polygons_to_svg(
-            extract_polygons(labels, palette, epsilon_ratio=_EPSILON_COARSE),
-            labels,
-            palette,
-            max_bytes=budget,
-            canvas_size=canvas_size,
-        )
+    fallback = _render_svg(
+        labels,
+        palette,
+        budget=budget,
+        canvas_size=canvas_size,
+        epsilon_ratio=_EPSILON_COARSE,
     )
-    if len(fallback.encode("utf-8")) <= budget:
+    if _svg_is_legal(fallback, budget):
         return fallback
     return polygons_to_svg([], labels, palette, max_bytes=budget, canvas_size=canvas_size)

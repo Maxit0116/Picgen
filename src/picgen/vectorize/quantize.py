@@ -521,6 +521,8 @@ def _kmeans_quantize(
     rgb: np.ndarray,
     n_colors: int,
     seed: int = _DEFAULT_SEED,
+    *,
+    cleanup: bool = False,
 ) -> tuple[np.ndarray, list[RGB]]:
     import cv2
 
@@ -549,8 +551,9 @@ def _kmeans_quantize(
     palette = [_as_rgb_tuple(row) for row in palette_arr]
     label_map = labels.reshape(rgb.shape[:2]).astype(np.int32)
     merged_labels, merged_palette = _merge_duplicate_colors(label_map, palette)
-    cleaned_labels, cleaned_palette = _cleanup_quantized(merged_labels, merged_palette)
-    return _sort_palette(cleaned_labels, cleaned_palette)
+    if cleanup:
+        merged_labels, merged_palette = _cleanup_quantized(merged_labels, merged_palette)
+    return _sort_palette(merged_labels, merged_palette)
 
 
 def quantize_image(
@@ -558,22 +561,32 @@ def quantize_image(
     n_colors: int = 6,
     working_size: int = _DEFAULT_WORKING_SIZE,
     seed: int = _DEFAULT_SEED,
+    *,
+    smooth: bool = False,
+    cleanup: bool = False,
 ) -> tuple[np.ndarray, list[RGB]]:
     """Resize and reduce an image to ``n_colors`` palette entries.
 
     Returns a 2-D integer label map of shape ``(working_size, working_size)``
     and the corresponding list of RGB triples. ``seed`` pins OpenCV's RNG so
     repeated calls on the same image yield identical labels and colors.
+
+    The default path keeps Round 0 fidelity: no bilateral smoothing and no
+    rare-color / dark-blob cleanup. Pass ``smooth=True`` and/or
+    ``cleanup=True`` to opt into the heavier Round 2–3 filters.
     """
     if n_colors < 1:
         raise ValueError("n_colors must be at least 1")
 
     resized = _resize_rgb(_as_uint8_rgb(image), working_size)
-    rgb = _restore_bright_specks(resized, _edge_preserving_smooth(resized))
+    rgb = resized
+    if smooth:
+        rgb = _restore_bright_specks(resized, _edge_preserving_smooth(resized))
     unique = np.unique(rgb.reshape(-1, 3), axis=0)
     if unique.shape[0] <= n_colors:
         labels, palette = _palette_from_unique(rgb)
-        labels, palette = _cleanup_quantized(labels, palette)
+        if cleanup:
+            labels, palette = _cleanup_quantized(labels, palette)
         return _stamp_bright_specks(resized, labels, palette)
 
     cluster_count = min(n_colors, int(unique.shape[0]))
@@ -582,5 +595,5 @@ def quantize_image(
         labels = np.zeros(rgb.shape[:2], dtype=np.int32)
         return _stamp_bright_specks(resized, labels, [mean])
 
-    labels, palette = _kmeans_quantize(rgb, cluster_count, seed=seed)
+    labels, palette = _kmeans_quantize(rgb, cluster_count, seed=seed, cleanup=cleanup)
     return _stamp_bright_specks(resized, labels, palette)
