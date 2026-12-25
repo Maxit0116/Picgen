@@ -117,6 +117,7 @@ def test_model_forwards_wave1_kwargs_to_diffusion_backend(monkeypatch):
         time_budget_s=12.5,
         early_stop_score=0.88,
         hybrid_llm_svg=False,
+        paligemma_rerank=True,
         candidates=4,
     )
     kwargs = RecordingDiffusionBackend.last_kwargs
@@ -131,6 +132,7 @@ def test_model_forwards_wave1_kwargs_to_diffusion_backend(monkeypatch):
     assert kwargs["time_budget_seconds"] == 12.5
     assert kwargs["early_stop_score"] == 0.88
     assert kwargs["candidates"] == 4
+    assert kwargs["paligemma_rerank"] is True
     metric_opt = kwargs["metric_opt"]
     assert isinstance(metric_opt, MetricOptConfig)
     assert metric_opt.enabled is True
@@ -263,6 +265,12 @@ def test_run_kaggle_eval_cli_accepts_wave2_flags():
 
     off = run_kaggle_eval.parse_args(["--no-preprocess-aware-rerank"])
     assert off.preprocess_aware_rerank is False
+    assert off.paligemma_rerank is False
+
+    pg = run_kaggle_eval.parse_args(["--paligemma-rerank", "--no-paligemma-rerank"])
+    assert pg.paligemma_rerank is False
+    pg_on = run_kaggle_eval.parse_args(["--paligemma-rerank"])
+    assert pg_on.paligemma_rerank is True
 
     # Existing flags stay valid.
     legacy = run_kaggle_eval.parse_args(["--datasets", "official,val", "--ocr-guard", "--preprocess"])
@@ -448,10 +456,11 @@ def test_round1_notebook_mentions_eval_matrix_and_no_submission():
     notebook = json.loads((ROOT / "notebooks" / "kaggle_full_eval.ipynb").read_text(encoding="utf-8"))
     text = package_kaggle.notebook_source_text(notebook)
     assert "paligemma2-10b-mix-448" in text
-    assert "sd-turbo-baseline" in text
-    assert "sd-turbo-c4" in text
-    assert "sd-turbo-c4-preon" in text
-    assert "sdxl-turbo-clean" in text
+    assert "sd-turbo-r5-c2-pg" in text
+    assert "sd-turbo-r5-c4-pg" in text
+    assert "sdxl-turbo-r5-c4-pg" in text
+    assert "--paligemma-rerank" in text
+    assert "--no-preprocess-aware-rerank" in text
     assert "kaggle_holdout" in text or "--dataset\", \"holdout\"" in text or '"holdout"' in text
     assert "picgen_full_eval_summary.md" in text
     assert "picgen_full_eval_summary.csv" in text
