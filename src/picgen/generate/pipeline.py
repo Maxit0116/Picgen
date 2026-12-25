@@ -10,6 +10,8 @@ import time
 from dataclasses import replace
 from typing import Any, Iterable
 
+from pathlib import Path
+
 from picgen.eval.score import score_item
 from picgen.generate.diffusion import DiffusionBackend
 from picgen.generate.text_risk import (
@@ -17,6 +19,7 @@ from picgen.generate.text_risk import (
     apply_text_risk_penalty,
     estimate_generation_text_risk,
 )
+from picgen.runtime.offline import candidate_weight_roots, looks_like_model_snapshot
 from picgen.postprocess.metric_opt import (
     MetricOptConfig,
     apply_metric_opt,
@@ -165,6 +168,114 @@ def paligemma_rank_key(ocr_clean: bool, score: float, stage1_score: float = 0.0)
     return (1 if ocr_clean else 0, float(score), float(stage1_score))
 
 
+def dual_view_selection_score(
+    raw: dict[str, Any] | None,
+    preprocessed: dict[str, Any] | None,
+) -> float | None:
+    """Rank OCR-clean candidates by balanced OFF/ON official-view finals.
+
+    ``0.5 * min(final_off, final_on) + 0.5 * mean(final_off, final_on)`` prefers
+    a candidate that stays strong on both views over one that collapses after
+    official preprocessing.
+    """
+    raw_final = (raw or {}).get("final")
+    prep_final = (preprocessed or {}).get("final")
+    if raw_final is None or prep_final is None:
+        return None
+    final_off = float(raw_final)
+    final_on = float(prep_final)
+    weaker = min(final_off, final_on)
+    average = 0.5 * final_off + 0.5 * final_on
+    return float(0.5 * weaker + 0.5 * average)
+
+
+def resolve_scorer_weights_dir(diffusion: Any) -> str | None:
+    """Return a shared weights root for CLIP / PaliGemma, never a snapshot folder.
+
+    ``DiffusionBackend.weights_root`` is often the diffusion snapshot itself
+    (for example ``/tmp/weights/sd-turbo``). Passing that folder as the exclusive
+    scorer ``weights_dir`` hides sibling CLIP weights and Kaggle-mounted
+    PaliGemma. Prefer an explicit shared ``weights_dir`` when it is not a
+    snapshot; otherwise return ``None`` so ``candidate_weight_roots()`` can use
+    ``PICGEN_WEIGHTS``, ``/tmp/weights``, and Kaggle mounts.
+    """
+    for attr in ("weights_dir", "weights_root"):
+        value = getattr(diffusion, attr, None)
+        if value is None or value == "":
+            continue
+        path = Path(value)
+        if looks_like_model_snapshot(path):
+            parent = path.parent
+            if parent != path and not looks_like_model_snapshot(parent):
+                return str(parent)
+            continue
+        return str(path)
+    return None
+
+
+def _normalize_ocr_source(value: Any) -> str:
+    source = str(value or "").strip().lower()
+    if source == "paligemma":
+        return "paligemma"
+    if source in {"heuristic", "proxy"}:
+        return "heuristic"
+    return "none"
+
+
+def _paligemma_bundle_loaded(bundle: Any) -> bool:
+    return isinstance(bundle, dict) and bundle.get("model") is not None
+
+
+def _clip_bundle_loaded() -> bool:
+    try:
+        from picgen.eval.aesthetic import _MODEL_CACHE
+    except Exception:
+        return False
+    return any(
+        isinstance(value, dict) and value.get("clip_model") is not None
+        for value in _MODEL_CACHE.values()
+    )
+
+
+def _empty_rerank_summary() -> dict[str, Any]:
+    return {
+        "paligemma_rerank_enabled": False,
+        "paligemma_loaded": False,
+        "clip_loaded": False,
+        "ocr_source": "none",
+        "selected_candidate_index": -1,
+        "selected_perturbed": False,
+        "candidates_total": 0,
+        "candidates_clean": 0,
+        "selected_ocr_raw_chars": 0,
+        "selected_ocr_pre_chars": 0,
+        "selected_final_off": None,
+        "selected_final_on": None,
+    }
+
+
+class _RerankStats(list):
+    """Per-candidate rerank rows plus generate()-level summary fields."""
+
+    def __init__(
+        self,
+        rows: list[dict[str, Any]] | None = None,
+        summary: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(rows or [])
+        self.summary = dict(summary or _empty_rerank_summary())
+        for key, value in self.summary.items():
+            setattr(self, key, value)
+
+    def __getitem__(self, key):  # type: ignore[override]
+        if isinstance(key, str):
+            return self.summary[key]
+        return super().__getitem__(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.summary.get(key, default)
+
+
 class DiffusionSvgBackend:
     """Generate candidate rasters, convert them to SVG, and keep the best score."""
 
@@ -186,6 +297,7 @@ class DiffusionSvgBackend:
         time_budget_seconds: float | None = None,
         num_candidates: int | None = None,
         paligemma_rerank: bool = False,
+        require_paligemma_rerank: bool = False,
         text_risk_penalty: bool = False,
         text_risk_penalty_strength: float | None = None,
         **kwargs: Any,
@@ -197,6 +309,7 @@ class DiffusionSvgBackend:
         self.metric_opt = _coerce_metric_opt(metric_opt)
         self.preprocess_aware_rerank = bool(preprocess_aware_rerank)
         self.paligemma_rerank = bool(paligemma_rerank)
+        self.require_paligemma_rerank = bool(require_paligemma_rerank)
         self.text_risk_penalty = bool(text_risk_penalty)
         if text_risk_penalty_strength is None:
             self.text_risk_penalty_strength = (
@@ -228,7 +341,12 @@ class DiffusionSvgBackend:
         self._constraints = SVGConstraints()
         self.last_metric_stats: list[dict[str, Any]] = []
         self.last_rerank_stats: list[dict[str, Any]] = []
+        self.last_rerank_summary: dict[str, Any] = _empty_rerank_summary()
         self._diffusion_offloaded = False
+        self._paligemma_loaded = False
+        self._clip_loaded = False
+        self._ocr_source = "none"
+        self._scorer_search_roots: list[str] = []
 
     def release(self) -> None:
         """Free the diffusion pipeline and cached GPU memory."""
@@ -263,6 +381,13 @@ class DiffusionSvgBackend:
             self._reset_completed()
             self.last_metric_stats = []
             self.last_rerank_stats = []
+            self.last_rerank_summary = _empty_rerank_summary()
+            self._paligemma_loaded = False
+            self._clip_loaded = False
+            self._ocr_source = "none"
+            self._scorer_search_roots = [
+                str(root) for root in candidate_weight_roots(self._scorer_weights_dir())
+            ]
             if self.paligemma_rerank:
                 return self._generate_paligemma_two_stage(
                     description,
@@ -272,6 +397,7 @@ class DiffusionSvgBackend:
             best_svg = None
             best_score = -1.0
             best_index = -1
+            best_metrics: dict[str, Any] | None = None
             started = time.perf_counter()
             stop_reason = ""
             for index, image in self._iter_candidate_images(description, started=started):
@@ -300,6 +426,7 @@ class DiffusionSvgBackend:
                         best_score = score
                         best_svg = svg
                         best_index = index
+                        best_metrics = metrics
                 if self._cancel.is_set():
                     LOGGER.info("generation cancelled after candidate=%s", index)
                     stop_reason = "cancelled"
@@ -328,6 +455,17 @@ class DiffusionSvgBackend:
                 best_index,
                 best_score,
                 stop_reason or "complete",
+            )
+            self._record_rerank_summary(
+                selected_index=best_index,
+                selected_perturbed=False,
+                winner_metrics=best_metrics,
+                candidates_total=len(self.last_rerank_stats),
+                candidates_clean=sum(
+                    1
+                    for item in self.last_rerank_stats
+                    if not ocr_metrics_are_dirty(item)
+                ),
             )
             return best_svg
 
@@ -477,7 +615,7 @@ class DiffusionSvgBackend:
         return estimate_generation_text_risk(
             image,
             description=description,
-            weights_dir=getattr(self.diffusion, "weights_dir", None),
+            weights_dir=self._scorer_weights_dir(),
             svg=svg,
         )
 
@@ -498,18 +636,21 @@ class DiffusionSvgBackend:
             "item_id": item_id,
             "apply_preprocess": bool(apply_preprocess),
         }
-        weights_dir = getattr(self.diffusion, "weights_dir", None) or getattr(
-            self.diffusion, "weights_root", None
-        )
+        weights_dir = self._scorer_weights_dir()
         if weights_dir is not None:
             kwargs["weights_dir"] = str(weights_dir)
         try:
-            return score_item(svg, **kwargs)
+            metrics = score_item(svg, **kwargs)
         except TypeError:
             # Older test doubles may not accept apply_preprocess / weights_dir.
             kwargs.pop("apply_preprocess", None)
             kwargs.pop("weights_dir", None)
-            return score_item(svg, **kwargs)
+            metrics = score_item(svg, **kwargs)
+        if isinstance(metrics, dict):
+            self._note_ocr_source(metrics.get("ocr_source"))
+            if str(metrics.get("aesthetic_source") or "") == "clip" or _clip_bundle_loaded():
+                self._clip_loaded = True
+        return metrics
 
     def _score_view(
         self,
@@ -528,8 +669,8 @@ class DiffusionSvgBackend:
                 "paligemma" if self.paligemma_rerank and not self._score_item_overridden() else "score_item",
             )
             return metrics
-        weights_dir = getattr(self.diffusion, "weights_dir", None)
-        return score_generation_view(
+        weights_dir = self._scorer_weights_dir()
+        metrics = score_generation_view(
             svg,
             description=description,
             questions=questions,
@@ -537,6 +678,11 @@ class DiffusionSvgBackend:
             weights_dir=weights_dir,
             apply_preprocess=apply_preprocess,
         )
+        if isinstance(metrics, dict):
+            self._note_ocr_source(metrics.get("ocr_source"))
+            if str(metrics.get("aesthetic_source") or "") == "clip" or _clip_bundle_loaded():
+                self._clip_loaded = True
+        return metrics
 
     def _score_svg(
         self,
@@ -583,6 +729,14 @@ class DiffusionSvgBackend:
             svg = str(winner["svg"])
             score = float(winner.get("stage1_score") or 0.0)
             self._record_completed(int(winner["index"]), svg, score)
+            self._record_rerank_summary(
+                selected_index=int(winner["index"]),
+                selected_perturbed=False,
+                winner_metrics=winner.get("stage1_metrics"),
+                candidates_total=len(stage1),
+                candidates_clean=0,
+            )
+            self._enforce_required_paligemma()
             return svg
 
         winner = max(
@@ -601,6 +755,14 @@ class DiffusionSvgBackend:
             bool(winner.get("ocr_clean")),
             bool(winner.get("perturbed")),
         )
+        self._record_rerank_summary(
+            selected_index=int(winner.get("index") or 0),
+            selected_perturbed=bool(winner.get("perturbed")),
+            winner_metrics=winner,
+            candidates_total=len(evaluated),
+            candidates_clean=sum(1 for item in evaluated if item.get("ocr_clean")),
+        )
+        self._enforce_required_paligemma()
         return svg
 
     def _collect_stage1_candidates(
@@ -721,11 +883,9 @@ class DiffusionSvgBackend:
                 "svg_bytes": len(svg.encode("utf-8")),
                 "rerank_backend": "clip_heuristic",
             }
-        weights_dir = getattr(self.diffusion, "weights_dir", None) or getattr(
-            self.diffusion, "weights_root", None
-        )
+        weights_dir = self._scorer_weights_dir()
         try:
-            return score_generation_candidate(
+            metrics = score_generation_candidate(
                 svg,
                 description=description,
                 questions=questions,
@@ -733,6 +893,9 @@ class DiffusionSvgBackend:
                 weights_dir=None if weights_dir is None else str(weights_dir),
                 preprocess_aware_rerank=self.preprocess_aware_rerank,
             )
+            if str(metrics.get("aesthetic_source") or "") == "clip" or _clip_bundle_loaded():
+                self._clip_loaded = True
+            return metrics
         except Exception:
             LOGGER.debug("Stage 1 CLIP score failed; keeping generation order", exc_info=True)
             return {
@@ -804,7 +967,11 @@ class DiffusionSvgBackend:
             aesthetic_weight=self.aesthetic_weight,
             alignment_weight=self.alignment_weight,
         )
-        score = conservative_view_score(metrics, score)
+        dual_score = dual_view_selection_score(raw, preprocessed)
+        if dual_score is not None:
+            score = dual_score
+        else:
+            score = conservative_view_score(metrics, score)
         guard_report = candidate.get("guard_report")
         if guard_report is not None:
             score = rerank_priority(score, guard_report)
@@ -829,6 +996,9 @@ class DiffusionSvgBackend:
         metrics["skipped_vqa"] = skipped_vqa
         metrics["raw_ocr_chars"] = raw.get("ocr_chars")
         metrics["preprocessed_ocr_chars"] = preprocessed.get("ocr_chars")
+        metrics["raw_view"] = raw
+        metrics["preprocessed_view"] = preprocessed
+        self._note_ocr_source(raw.get("ocr_source") or preprocessed.get("ocr_source") or metrics.get("ocr_source"))
         self.last_rerank_stats.append(
             {
                 "candidate": index,
@@ -918,7 +1088,7 @@ class DiffusionSvgBackend:
             "vqa_adjusted": 0.0,
             "ocr_penalty": penalty,
             "ocr_chars": chars,
-            "ocr_source": ocr.get("ocr_source") or ocr.get("source") or "paligemma",
+            "ocr_source": ocr.get("ocr_source") or ocr.get("source") or "none",
             "svg_bytes": len(svg.encode("utf-8")),
             "apply_preprocess": bool(apply_preprocess),
             "rerank_backend": "paligemma",
@@ -930,9 +1100,7 @@ class DiffusionSvgBackend:
         from picgen.eval.score import RENDER_SIZE
         from picgen.svg.render import svg_to_png
 
-        weights_dir = getattr(self.diffusion, "weights_dir", None) or getattr(
-            self.diffusion, "weights_root", None
-        )
+        weights_dir = self._scorer_weights_dir()
         try:
             image = svg_to_png(svg, width=RENDER_SIZE, height=RENDER_SIZE, validate=False)
             if apply_preprocess:
@@ -944,6 +1112,7 @@ class DiffusionSvgBackend:
         except Exception:
             LOGGER.debug("dual-view OCR probe failed", exc_info=True)
             return {"ocr_chars": 0, "ocr_penalty": 1.0, "detected_chars": 0, "penalty": 1.0}
+        self._note_ocr_source(detection.get("source"))
         return {
             "ocr_chars": int(detection.get("detected_chars") or 0),
             "ocr_penalty": float(detection.get("penalty") or 0.0),
@@ -1022,15 +1191,30 @@ class DiffusionSvgBackend:
         """Free diffusion VRAM, then reuse the process-wide PaliGemma singleton."""
         self._empty_accelerator_cache()
         self._offload_diffusion_to_cpu()
-        weights_dir = getattr(self.diffusion, "weights_dir", None) or getattr(
-            self.diffusion, "weights_root", None
-        )
+        weights_dir = self._scorer_weights_dir()
+        self._scorer_search_roots = [
+            str(root) for root in candidate_weight_roots(weights_dir)
+        ]
+        bundle = None
         try:
-            from picgen.eval.paligemma_loader import load_paligemma
+            from picgen.eval.paligemma_loader import load_paligemma, paligemma_is_loaded
 
-            load_paligemma(None if weights_dir is None else str(weights_dir))
+            bundle = load_paligemma(None if weights_dir is None else str(weights_dir))
+            self._paligemma_loaded = _paligemma_bundle_loaded(bundle) or paligemma_is_loaded()
         except Exception:
             LOGGER.debug("PaliGemma singleton preload skipped", exc_info=True)
+            self._paligemma_loaded = False
+        if self.paligemma_rerank and not self._paligemma_loaded:
+            LOGGER.warning(
+                "PaliGemma rerank is enabled but PaliGemma 2 10B did not load; "
+                "OCR will fall back to the heuristic detector. searched_roots=%s",
+                self._scorer_search_roots,
+            )
+            if self.require_paligemma_rerank:
+                raise RuntimeError(
+                    "PaliGemma 2 10B failed to load while require_paligemma_rerank=True; "
+                    f"searched roots: {self._scorer_search_roots}"
+                )
         self._empty_accelerator_cache()
 
     def _restore_diffusion_after_scoring(self) -> None:
@@ -1108,6 +1292,81 @@ class DiffusionSvgBackend:
                     ipc_collect()
         except Exception:
             LOGGER.debug("CUDA cache cleanup failed", exc_info=True)
+
+    def _scorer_weights_dir(self) -> str | None:
+        return resolve_scorer_weights_dir(self.diffusion)
+
+    def _note_ocr_source(self, source: Any) -> None:
+        normalized = _normalize_ocr_source(source)
+        if normalized == "paligemma":
+            self._ocr_source = "paligemma"
+        elif normalized == "heuristic" and self._ocr_source != "paligemma":
+            self._ocr_source = "heuristic"
+
+    def _enforce_required_paligemma(self) -> None:
+        if not self.paligemma_rerank:
+            return
+        if self._ocr_source != "paligemma":
+            LOGGER.warning(
+                "PaliGemma rerank fell back to %s OCR; searched_roots=%s",
+                self._ocr_source,
+                self._scorer_search_roots,
+            )
+        if not self.require_paligemma_rerank:
+            return
+        if self._paligemma_loaded and self._ocr_source == "paligemma":
+            return
+        raise RuntimeError(
+            "PaliGemma rerank requires real PaliGemma OCR "
+            f"(loaded={self._paligemma_loaded}, ocr_source={self._ocr_source}); "
+            f"searched roots: {self._scorer_search_roots}"
+        )
+
+    def _record_rerank_summary(
+        self,
+        *,
+        selected_index: int,
+        selected_perturbed: bool,
+        winner_metrics: dict[str, Any] | None,
+        candidates_total: int,
+        candidates_clean: int,
+    ) -> None:
+        payload = winner_metrics or {}
+        metrics = payload.get("metrics") if isinstance(payload.get("metrics"), dict) else payload
+        raw = payload.get("raw_view") or metrics.get("raw_view") or {}
+        preprocessed = payload.get("preprocessed_view") or metrics.get("preprocessed_view") or {}
+        raw_chars = raw.get("ocr_chars")
+        if raw_chars is None:
+            raw_chars = metrics.get("raw_ocr_chars", metrics.get("ocr_chars") or 0)
+        pre_chars = preprocessed.get("ocr_chars")
+        if pre_chars is None:
+            pre_chars = metrics.get("preprocessed_ocr_chars", metrics.get("ocr_chars") or 0)
+        final_off = raw.get("final")
+        final_on = preprocessed.get("final")
+        if self._clip_loaded is False:
+            self._clip_loaded = _clip_bundle_loaded()
+        summary = {
+            "paligemma_rerank_enabled": bool(self.paligemma_rerank),
+            "paligemma_loaded": bool(self._paligemma_loaded),
+            "clip_loaded": bool(self._clip_loaded),
+            "ocr_source": self._ocr_source if self.paligemma_rerank else (
+                self._ocr_source if self._ocr_source != "none" else "heuristic"
+            ),
+            "selected_candidate_index": int(selected_index),
+            "selected_perturbed": bool(selected_perturbed),
+            "candidates_total": int(candidates_total),
+            "candidates_clean": int(candidates_clean),
+            "selected_ocr_raw_chars": int(raw_chars or 0),
+            "selected_ocr_pre_chars": int(pre_chars or 0),
+            "selected_final_off": None if final_off is None else float(final_off),
+            "selected_final_on": None if final_on is None else float(final_on),
+        }
+        self.last_rerank_summary = summary
+        # Keep last_rerank_stats as the per-candidate list used by existing tests,
+        # and also expose the generate()-level summary fields on that object.
+        rows = list(self.last_rerank_stats)
+        stats = _RerankStats(rows, summary)
+        self.last_rerank_stats = stats
 
     def _vectorize(self, image: Any, vectorizer: str) -> str:
         if vectorizer == "vtracer":
