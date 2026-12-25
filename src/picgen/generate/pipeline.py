@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import inspect
 import logging
+import re
 import threading
 import time
 from dataclasses import replace
@@ -33,7 +34,7 @@ from picgen.postprocess.metric_opt import (
 from picgen.postprocess.ocr_guard import OcrGuardConfig, apply_ocr_guard, rerank_priority
 from picgen.svg.constraints import SVGConstraints
 from picgen.svg.sanitize import ensure_valid_svg
-from picgen.vectorize import image_to_svg
+from picgen.vectorize import image_to_svg, suppress_text_overlays
 from picgen.vectorize.vtracer_backend import image_to_svg_vtracer, vtracer_available
 
 LOGGER = logging.getLogger("picgen.generate.pipeline")
@@ -42,11 +43,18 @@ _DEFAULT_SCORE_ITEM = score_item
 DEFAULT_CANDIDATES = 2
 OCR_HALLUCINATION_CHAR_LIMIT = 4
 OCR_HALLUCINATION_PENALTY_FLOOR = 0.99
-PALIGEMMA_EVAL_ALL_CANDIDATES_MAX = 4
-PALIGEMMA_STRONG_CLEAN_SCORE = 0.70
+# Round 6 stopped Stage 2 after 2 candidates whenever candidates > 4 and the
+# first OCR-clean dual-view score reached 0.70. Official c6 then recorded
+# candidates_total=2 on 6/15 prompts. Round 7 scores every generated candidate.
+PALIGEMMA_EVAL_ALL_CANDIDATES_MAX = 8
 VECTORIZE_OCR_PERTURBATIONS: tuple[dict[str, Any], ...] = (
     {"n_colors": 8, "epsilon_ratio": 0.011},
     {"n_colors": 8},
+    {"n_colors": 6, "suppress_overlays": True},
+)
+_WATERMARK_OCR_RE = re.compile(
+    r"(@[\w.]+|https?://|www\.|\.com\b|instagram|shutterstock|getty|unsplash|art_of_)",
+    re.IGNORECASE,
 )
 
 
@@ -146,13 +154,28 @@ def conservative_view_score(metrics: dict[str, Any], base_score: float) -> float
     return float(0.40 * float(base_score) + 0.60 * weaker)
 
 
+def ocr_text_looks_like_watermark(text: Any) -> bool:
+    """True when OCR text looks like a handle, URL, or stock watermark."""
+    value = str(text or "").strip()
+    if not value:
+        return False
+    return bool(_WATERMARK_OCR_RE.search(value))
+
+
 def ocr_metrics_are_dirty(metrics: dict[str, Any] | None) -> bool:
     """True when PaliGemma OCR looks like a hallucination on this view."""
     payload = metrics or {}
+    if payload.get("probe_failed"):
+        return True
     chars = int(payload.get("ocr_chars") or 0)
     penalty_raw = payload.get("ocr_penalty")
     penalty = 1.0 if penalty_raw is None else float(penalty_raw)
-    return chars > OCR_HALLUCINATION_CHAR_LIMIT or penalty < OCR_HALLUCINATION_PENALTY_FLOOR
+    text = payload.get("ocr_text", payload.get("text"))
+    return (
+        chars > OCR_HALLUCINATION_CHAR_LIMIT
+        or penalty < OCR_HALLUCINATION_PENALTY_FLOOR
+        or ocr_text_looks_like_watermark(text)
+    )
 
 
 def dual_view_ocr_clean(
@@ -166,6 +189,57 @@ def dual_view_ocr_clean(
 def paligemma_rank_key(ocr_clean: bool, score: float, stage1_score: float = 0.0) -> tuple[int, float, float]:
     """OCR-clean dual-view candidates always outrank OCR-dirty ones."""
     return (1 if ocr_clean else 0, float(score), float(stage1_score))
+
+
+def official_view_finals(
+    raw: dict[str, Any] | None,
+    preprocessed: dict[str, Any] | None,
+) -> tuple[float | None, float | None]:
+    """Return the official preprocess-OFF and preprocess-ON finals when present."""
+    raw_final = (raw or {}).get("final")
+    prep_final = (preprocessed or {}).get("final")
+    off = None if raw_final is None else float(raw_final)
+    on = None if prep_final is None else float(prep_final)
+    return off, on
+
+
+def official_mean_final(
+    raw: dict[str, Any] | None,
+    preprocessed: dict[str, Any] | None,
+) -> float | None:
+    """Average the two official view finals that Kaggle eval reports separately."""
+    final_off, final_on = official_view_finals(raw, preprocessed)
+    if final_off is None or final_on is None:
+        return None
+    return float(0.5 * final_off + 0.5 * final_on)
+
+
+def paligemma_selection_key(item: dict[str, Any]) -> tuple[int, float, float, float, float]:
+    """Rank Stage-2 candidates by OCR safety, then official OFF/ON finals.
+
+    Round 6 stored ``blend_rerank_views`` ``final`` on each row but selected with
+    ``dual_view_selection_score``. That mismatch could keep a candidate whose
+    recorded blended final was lower than another evaluated candidate. Ranking
+    by the official-view mean, then the weaker view, then aesthetic, matches
+    the two reported eval scores more closely.
+    """
+    raw = item.get("raw_view") or {}
+    preprocessed = item.get("preprocessed_view") or {}
+    mean_final = official_mean_final(raw, preprocessed)
+    final_off, final_on = official_view_finals(raw, preprocessed)
+    weaker = 0.0
+    if final_off is not None and final_on is not None:
+        weaker = min(final_off, final_on)
+    metrics = item.get("metrics") if isinstance(item.get("metrics"), dict) else item
+    aesthetic = metrics.get("aesthetic") if isinstance(metrics, dict) else None
+    score = mean_final if mean_final is not None else float(item.get("score") or 0.0)
+    return (
+        1 if item.get("ocr_clean") else 0,
+        float(score),
+        float(weaker),
+        0.0 if aesthetic is None else float(aesthetic),
+        float(item.get("stage1_score") or 0.0),
+    )
 
 
 def dual_view_selection_score(
@@ -745,12 +819,25 @@ class DiffusionSvgBackend:
         stage1.sort(key=lambda item: float(item.get("stage1_score") or 0.0), reverse=True)
         self._prepare_paligemma_scoring()
         evaluated: list[dict[str, Any]] = []
+        winner: dict[str, Any] | None = None
         try:
             evaluated = self._score_stage2_candidates(stage1, description, questions)
             if evaluated and not any(item.get("ocr_clean") for item in evaluated):
                 evaluated.extend(
                     self._perturb_top_stage1_candidate(stage1[0], description, questions)
                 )
+            if evaluated:
+                winner = max(evaluated, key=paligemma_selection_key)
+                if not winner.get("ocr_clean"):
+                    recovered = self._recover_ocr_clean_candidates(
+                        winner,
+                        stage1,
+                        description,
+                        questions,
+                    )
+                    if recovered:
+                        evaluated.extend(recovered)
+                        winner = max(evaluated, key=paligemma_selection_key)
         finally:
             self._restore_diffusion_after_scoring()
 
@@ -770,14 +857,8 @@ class DiffusionSvgBackend:
             self._enforce_required_paligemma()
             return svg
 
-        winner = max(
-            evaluated,
-            key=lambda item: paligemma_rank_key(
-                bool(item.get("ocr_clean")),
-                float(item.get("score") or 0.0),
-                float(item.get("stage1_score") or 0.0),
-            ),
-        )
+        if winner is None:
+            winner = max(evaluated, key=paligemma_selection_key)
         svg = str(winner["svg"])
         LOGGER.info(
             "selected paligemma candidate=%s score=%.4f ocr_clean=%s perturbed=%s",
@@ -793,6 +874,13 @@ class DiffusionSvgBackend:
             candidates_total=len(evaluated),
             candidates_clean=sum(1 for item in evaluated if item.get("ocr_clean")),
         )
+        extra = {"stage1_total": len(stage1), "stage2_evaluated": len(evaluated)}
+        self.last_rerank_summary.update(extra)
+        summary = getattr(self.last_rerank_stats, "summary", None)
+        if isinstance(summary, dict):
+            summary.update(extra)
+            for key, value in extra.items():
+                setattr(self.last_rerank_stats, key, value)
         self._enforce_required_paligemma()
         return svg
 
@@ -942,31 +1030,19 @@ class DiffusionSvgBackend:
         questions: list[dict[str, Any]] | None,
     ) -> list[dict[str, Any]]:
         evaluated: list[dict[str, Any]] = []
-        eval_all = len(stage1) <= PALIGEMMA_EVAL_ALL_CANDIDATES_MAX or self.candidates <= PALIGEMMA_EVAL_ALL_CANDIDATES_MAX
-        min_eval = len(stage1) if eval_all else min(len(stage1), 2)
-        strong_threshold = (
-            float(self.early_stop_score)
-            if self.early_stop_score is not None
-            else PALIGEMMA_STRONG_CLEAN_SCORE
-        )
-        found_strong_clean = False
+        # Always score every Stage-1 candidate. Round 6 early-stopped after two
+        # OCR-clean dual-view scores >= 0.70 when candidates > 4, which left
+        # later rasters unevaluated on official c6.
         for candidate in stage1:
             if self._cancel.is_set() and evaluated:
                 break
             scored = self._score_paligemma_candidate(candidate, description, questions)
             evaluated.append(scored)
-            if scored.get("ocr_clean") and float(scored.get("score") or 0.0) >= strong_threshold:
-                found_strong_clean = True
-            if (
-                not eval_all
-                and len(evaluated) >= min_eval
-                and found_strong_clean
-            ):
-                LOGGER.info(
-                    "stage2 early stop after %s candidates; OCR-clean dual-view winner found",
-                    len(evaluated),
-                )
-                break
+        LOGGER.info(
+            "stage2 evaluated %s/%s candidates; early_stop=off",
+            len(evaluated),
+            len(stage1),
+        )
         return evaluated
 
     def _score_paligemma_candidate(
@@ -998,8 +1074,11 @@ class DiffusionSvgBackend:
             aesthetic_weight=self.aesthetic_weight,
             alignment_weight=self.alignment_weight,
         )
+        official_mean = official_mean_final(raw, preprocessed)
         dual_score = dual_view_selection_score(raw, preprocessed)
-        if dual_score is not None:
+        if official_mean is not None:
+            score = official_mean
+        elif dual_score is not None:
             score = dual_score
         else:
             score = conservative_view_score(metrics, score)
@@ -1027,6 +1106,8 @@ class DiffusionSvgBackend:
         metrics["skipped_vqa"] = skipped_vqa
         metrics["raw_ocr_chars"] = raw.get("ocr_chars")
         metrics["preprocessed_ocr_chars"] = preprocessed.get("ocr_chars")
+        metrics["raw_ocr_text"] = raw.get("ocr_text") or raw.get("text") or ""
+        metrics["preprocessed_ocr_text"] = preprocessed.get("ocr_text") or preprocessed.get("text") or ""
         metrics["raw_view"] = raw
         metrics["preprocessed_view"] = preprocessed
         self._note_ocr_source(raw.get("ocr_source") or preprocessed.get("ocr_source") or metrics.get("ocr_source"))
@@ -1041,6 +1122,7 @@ class DiffusionSvgBackend:
                 "vqa_adjusted": metrics.get("vqa_adjusted"),
                 "ocr_penalty": metrics.get("ocr_penalty"),
                 "ocr_chars": metrics.get("ocr_chars"),
+                "ocr_text": metrics.get("raw_ocr_text") or metrics.get("preprocessed_ocr_text") or metrics.get("ocr_text") or "",
                 "ocr_clean": ocr_clean,
                 "apply_preprocess": True,
                 "svg_bytes": metrics.get("svg_bytes") or len(svg.encode("utf-8")),
@@ -1083,6 +1165,8 @@ class DiffusionSvgBackend:
         item_id: str,
     ) -> tuple[dict[str, Any], dict[str, Any], bool]:
         skipped_vqa = False
+        raw_ocr: dict[str, Any] = {}
+        prep_ocr: dict[str, Any] = {}
         if not self._score_item_overridden():
             raw_ocr = self._detect_svg_ocr(svg, apply_preprocess=False)
             prep_ocr = self._detect_svg_ocr(svg, apply_preprocess=True)
@@ -1101,6 +1185,12 @@ class DiffusionSvgBackend:
         preprocessed = dict(preprocessed)
         preprocessed.setdefault("apply_preprocess", True)
         preprocessed.setdefault("rerank_backend", "paligemma")
+        if not self._score_item_overridden():
+            raw.setdefault("ocr_text", raw_ocr.get("text") or raw.get("ocr_text") or "")
+            preprocessed.setdefault(
+                "ocr_text",
+                prep_ocr.get("text") or preprocessed.get("ocr_text") or "",
+            )
         return raw, preprocessed, skipped_vqa
 
     def _ocr_only_metrics(
@@ -1119,6 +1209,8 @@ class DiffusionSvgBackend:
             "vqa_adjusted": 0.0,
             "ocr_penalty": penalty,
             "ocr_chars": chars,
+            "ocr_text": ocr.get("text") or ocr.get("ocr_text") or "",
+            "probe_failed": bool(ocr.get("probe_failed")),
             "ocr_source": ocr.get("ocr_source") or ocr.get("source") or "none",
             "svg_bytes": len(svg.encode("utf-8")),
             "apply_preprocess": bool(apply_preprocess),
@@ -1142,7 +1234,17 @@ class DiffusionSvgBackend:
             )
         except Exception:
             LOGGER.debug("dual-view OCR probe failed", exc_info=True)
-            return {"ocr_chars": 0, "ocr_penalty": 1.0, "detected_chars": 0, "penalty": 1.0}
+            # A failed probe must not look OCR-clean; otherwise a watermarked
+            # SVG can win rerank and then score ~0 on the official metric.
+            return {
+                "ocr_chars": 99,
+                "ocr_penalty": 0.0,
+                "detected_chars": 99,
+                "penalty": 0.0,
+                "probe_failed": True,
+                "text": "",
+                "ocr_text": "",
+            }
         self._note_ocr_source(detection.get("source"))
         return {
             "ocr_chars": int(detection.get("detected_chars") or 0),
@@ -1152,6 +1254,7 @@ class DiffusionSvgBackend:
             "ocr_source": detection.get("source"),
             "source": detection.get("source"),
             "text": detection.get("text") or "",
+            "ocr_text": detection.get("text") or "",
         }
 
     def _perturb_top_stage1_candidate(
@@ -1183,6 +1286,54 @@ class DiffusionSvgBackend:
             extras.append(scored)
             if scored.get("ocr_clean"):
                 LOGGER.info("perturbation %s recovered an OCR-clean dual-view candidate", params)
+                break
+        return extras
+
+    def _recover_ocr_clean_candidates(
+        self,
+        winner: dict[str, Any],
+        stage1: list[dict[str, Any]],
+        description: str,
+        questions: list[dict[str, Any]] | None,
+    ) -> list[dict[str, Any]]:
+        """Retry overlay suppression when the selected SVG is still OCR-dirty."""
+        extras: list[dict[str, Any]] = []
+        seen_svg = {str(winner.get("svg") or "")}
+        ordered: list[dict[str, Any]] = [winner]
+        for candidate in stage1:
+            if candidate is winner:
+                continue
+            ordered.append(candidate)
+        LOGGER.info("selected candidate is OCR-dirty; retrying overlay suppression")
+        for candidate in ordered:
+            image = candidate.get("image")
+            vectorizer = str(candidate.get("vectorizer") or "opencv")
+            if image is None or vectorizer != "opencv":
+                continue
+            try:
+                cleaned = suppress_text_overlays(image)
+            except Exception:
+                LOGGER.debug("overlay suppression failed", exc_info=True)
+                continue
+            suppressed_svg = self._vectorize(cleaned, "opencv", suppress_overlays=False)
+            if not suppressed_svg:
+                continue
+            suppressed_svg = ensure_valid_svg(suppressed_svg)
+            if suppressed_svg in seen_svg or not self._constraints.is_valid(suppressed_svg):
+                continue
+            seen_svg.add(suppressed_svg)
+            scored = self._score_paligemma_candidate(
+                {**candidate, "svg": suppressed_svg, "perturbed": True},
+                description,
+                questions,
+                perturbed=True,
+            )
+            extras.append(scored)
+            if scored.get("ocr_clean"):
+                LOGGER.info(
+                    "overlay suppression recovered an OCR-clean candidate from index=%s",
+                    candidate.get("index"),
+                )
                 break
         return extras
 
@@ -1399,9 +1550,11 @@ class DiffusionSvgBackend:
         stats = _RerankStats(rows, summary)
         self.last_rerank_stats = stats
 
-    def _vectorize(self, image: Any, vectorizer: str) -> str:
+    def _vectorize(self, image: Any, vectorizer: str, *, suppress_overlays: bool = False) -> str:
         if vectorizer == "vtracer":
             return image_to_svg_vtracer(image)
+        if suppress_overlays:
+            return image_to_svg(image, suppress_overlays=True)
         return image_to_svg(image)
 
     def _active_vectorizers(self) -> tuple[str, ...]:

@@ -144,13 +144,15 @@ def test_landscape_and_abstract_prompts_match_round0_concise_form():
     assert landscape == (
         "a purple forest at dusk, "
         f"{STYLE_SUFFIX}, wide establishing landscape, clear horizon and layered depth, "
-        "simple sky and ground planes, natural limited palette"
+        "simple sky and ground planes, natural limited palette, vivid color contrast"
     )
     assert abstract == (
         "crimson rectangles forming a chaotic grid, "
         f"{STYLE_SUFFIX}, geometric abstract composition, bold flat color blocks, "
-        "no scenery, shapes only, balanced negative space"
+        "no scenery, shapes only, balanced negative space, centered motif"
     )
+    assert "vivid color contrast" in landscape
+    assert "centered motif" in abstract
     assert "wide empty landscape, open horizon" in snowy
     assert len(landscape.split()) <= PROMPT_WORD_BUDGET
     assert len(abstract.split()) <= PROMPT_WORD_BUDGET

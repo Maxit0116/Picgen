@@ -20,6 +20,7 @@ import inspect
 import json
 import logging
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -231,7 +232,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--weights-dir", default=None, help="Local weights root (PICGEN_WEIGHTS)")
     parser.add_argument("--output", default=None, help="Directory for the Markdown/JSON report")
-    parser.add_argument("--timeout", type=float, default=240.0)
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=240.0,
+        help="Per-item generation timeout. PaliGemma rerank raises the default to 600s.",
+    )
+    parser.add_argument(
+        "--score-both-preprocess",
+        action="store_true",
+        help="Score generated SVGs with preprocess OFF and ON in the same process",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--limit",
@@ -294,7 +305,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Directory of previously generated SVGs to score (implies --skip-generate)",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if bool(getattr(args, "paligemma_rerank", False)) and float(args.timeout) == 240.0:
+        args.timeout = 600.0
+    return args
 
 
 def is_kaggle() -> bool:
@@ -1734,6 +1748,8 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
         "dry_run": bool(args.dry_run),
         "skip_generate": bool(args.skip_generate or getattr(args, "results_from", None)),
         "skip_score": bool(getattr(args, "skip_score", False)),
+        "score_both_preprocess": bool(getattr(args, "score_both_preprocess", False)),
+        "timeout": float(args.timeout),
         "gpu": gpu,
         "repo_root": str(repo_root),
         "kaggle": is_kaggle(),
@@ -1816,7 +1832,9 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
                 results_dir = output_dir / dataset["name"] / system
             generated[system] = {"generation": generation, "results_dir": results_dir}
             release_generation_memory()
-            if not skip_score:
+            # Keep the shared PaliGemma singleton loaded between generation
+            # rerank and official scoring so Kaggle does not cold-load 10B twice.
+            if not skip_score and not bool(getattr(args, "paligemma_rerank", False)):
                 release_between_backends()
 
         # Drop generation models before loading PaliGemma 2 10B + CLIP.
@@ -1866,44 +1884,80 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
                     release_generation_memory()
                     continue
                 try:
-                    scored = score_results_dir(
-                        results_dir=results_dir,
-                        descriptions_csv=subset_csv,
-                        questions_path=resolved_questions,
-                        output_dir=output_dir / dataset["name"] / f"{system}_eval",
-                        weights_dir=str(weights_dir),
-                        apply_preprocess=bool(args.preprocess),
-                    )
-                    details = enrich_ocr_diagnostics(list(scored.get("items") or []), weights_dir=weights_dir)
-                    details = merge_generation_rerank_into_details(details, generation)
-                    eval_dir = output_dir / dataset["name"] / f"{system}_eval"
-                    persist_item_diagnostics(eval_dir, details)
-                    rerank_aggregate = aggregate_rerank_stats(details)
-                    persist_rerank_summary(eval_dir, rerank_aggregate)
-                    persist_rerank_summary(results_dir, rerank_aggregate)
-                    metrics = enrich_category_breakdown(compact_metrics(scored), details, generation)
-                    hits, total = count_ocr_hits(details)
-                    metrics["ocr_hit_count"] = hits
-                    metrics["ocr_hit_total"] = total
-                    metrics["ocr_hits"] = f"{hits}/{total}"
-                    worst = bottom_scoring_prompts(details, limit=5)
-                    payload["metrics"] = metrics
-                    payload["bottom5"] = worst
-                    payload["worst5"] = worst
-                    payload["items"] = details
-                    payload["ocr_hits"] = f"{hits}/{total}"
-                    payload["ocr_hit_count"] = hits
-                    payload["ocr_hit_total"] = total
-                    payload["rerank"] = rerank_aggregate
-                    payload["paligemma_rerank_loaded_count"] = rerank_aggregate["paligemma_rerank_loaded_count"]
-                    payload["clip_rerank_loaded_count"] = rerank_aggregate["clip_rerank_loaded_count"]
-                    payload["ocr_sources"] = rerank_aggregate["ocr_sources"]
-                    payload["perturbed_count"] = rerank_aggregate["perturbed_count"]
-                    sources = metrics.get("score_sources") or {}
-                    for key in merged_sources:
-                        for value in sources.get(key) or []:
-                            if value:
-                                merged_sources[key].add(str(value))
+                    score_both = bool(getattr(args, "score_both_preprocess", False))
+                    preprocess_modes = (False, True) if score_both else (bool(args.preprocess),)
+                    last_metrics: dict[str, Any] = {}
+                    last_details: list[dict[str, Any]] = []
+                    last_worst: list[dict[str, Any]] = []
+                    last_hits = 0
+                    last_total = 0
+                    last_rerank: dict[str, Any] = {}
+                    for apply_preprocess in preprocess_modes:
+                        suffix = "preon" if apply_preprocess else "preoff"
+                        eval_dir = output_dir / dataset["name"] / (
+                            f"{system}_eval_{suffix}" if score_both else f"{system}_eval"
+                        )
+                        scored = score_results_dir(
+                            results_dir=results_dir,
+                            descriptions_csv=subset_csv,
+                            questions_path=resolved_questions,
+                            output_dir=eval_dir,
+                            weights_dir=str(weights_dir),
+                            apply_preprocess=bool(apply_preprocess),
+                        )
+                        details = enrich_ocr_diagnostics(list(scored.get("items") or []), weights_dir=weights_dir)
+                        details = merge_generation_rerank_into_details(details, generation)
+                        persist_item_diagnostics(eval_dir, details)
+                        rerank_aggregate = aggregate_rerank_stats(details)
+                        persist_rerank_summary(eval_dir, rerank_aggregate)
+                        persist_rerank_summary(results_dir, rerank_aggregate)
+                        metrics = enrich_category_breakdown(compact_metrics(scored), details, generation)
+                        hits, total = count_ocr_hits(details)
+                        metrics["ocr_hit_count"] = hits
+                        metrics["ocr_hit_total"] = total
+                        metrics["ocr_hits"] = f"{hits}/{total}"
+                        worst = bottom_scoring_prompts(details, limit=5)
+                        if score_both:
+                            payload[f"metrics_{suffix}"] = metrics
+                            payload[f"items_{suffix}"] = details
+                            payload[f"ocr_hits_{suffix}"] = f"{hits}/{total}"
+                            payload[f"bottom5_{suffix}"] = worst
+                        last_metrics = metrics
+                        last_details = details
+                        last_worst = worst
+                        last_hits = hits
+                        last_total = total
+                        last_rerank = rerank_aggregate
+                        sources = metrics.get("score_sources") or {}
+                        for key in merged_sources:
+                            for value in sources.get(key) or []:
+                                if value:
+                                    merged_sources[key].add(str(value))
+                    if score_both:
+                        default_eval = output_dir / dataset["name"] / f"{system}_eval"
+                        on_eval = output_dir / dataset["name"] / f"{system}_eval_preon"
+                        if on_eval.is_dir():
+                            default_eval.mkdir(parents=True, exist_ok=True)
+                            for child in on_eval.iterdir():
+                                target = default_eval / child.name
+                                if child.is_dir():
+                                    if target.exists():
+                                        shutil.rmtree(target)
+                                    shutil.copytree(child, target)
+                                else:
+                                    shutil.copy2(child, target)
+                    payload["metrics"] = last_metrics
+                    payload["bottom5"] = last_worst
+                    payload["worst5"] = last_worst
+                    payload["items"] = last_details
+                    payload["ocr_hits"] = f"{last_hits}/{last_total}"
+                    payload["ocr_hit_count"] = last_hits
+                    payload["ocr_hit_total"] = last_total
+                    payload["rerank"] = last_rerank
+                    payload["paligemma_rerank_loaded_count"] = last_rerank.get("paligemma_rerank_loaded_count")
+                    payload["clip_rerank_loaded_count"] = last_rerank.get("clip_rerank_loaded_count")
+                    payload["ocr_sources"] = last_rerank.get("ocr_sources") or []
+                    payload["perturbed_count"] = last_rerank.get("perturbed_count")
                 except Exception as exc:  # noqa: BLE001 - record failure, keep the report
                     print(f"Scoring failed for {system}: {exc}")
                     payload["status"] = "FAILED"

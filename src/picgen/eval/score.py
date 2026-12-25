@@ -136,6 +136,7 @@ def score_item(
         "aesthetic": round(float(aesthetic["score"]), 6),
         "ocr_penalty": round(float(ocr["penalty"]), 6),
         "ocr_chars": int(ocr["detected_chars"]),
+        "ocr_text": str(ocr.get("text") or ""),
         "vqa": round(float(vqa["score"]), 6),
         "vqa_adjusted": round(vqa_adjusted, 6),
         "final": round(final, 6),

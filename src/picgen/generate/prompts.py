@@ -267,12 +267,14 @@ _CATEGORY_PROMPT_EXTRAS: dict[str, tuple[str, ...]] = {
         "clear horizon and layered depth",
         "simple sky and ground planes",
         "natural limited palette",
+        "vivid color contrast",
     ),
     "abstract": (
         "geometric abstract composition",
         "bold flat color blocks",
         "no scenery, shapes only",
         "balanced negative space",
+        "centered motif",
     ),
     "fashion": (
         "isolated garment only",
