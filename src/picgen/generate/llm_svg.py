@@ -347,6 +347,7 @@ def build_llm_svg_prompt(description: str, category: str | None = None) -> str:
         "Use a 384 by 384 canvas, flat vector shapes, and a limited palette.\n"
         "Allowed elements include svg, g, path, rect, circle, ellipse, line, "
         "polyline, and polygon.\n"
+        "Do not draw captions, signatures, logos, or corner stamps.\n"
         "Do not use text, image, script, style, animation, or external links.\n"
         "Keep the SVG under 10000 bytes.\n"
         f"Negative constraints: {negative}.\n"

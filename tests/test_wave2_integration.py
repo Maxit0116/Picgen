@@ -155,6 +155,11 @@ def test_hybrid_llm_svg_only_wins_when_it_scores_higher(monkeypatch):
     monkeypatch.setattr("picgen.generate.pipeline.score_item", _fake_score)
     monkeypatch.setattr("picgen.model.llm_svg_available", lambda weights_dir=None: True)
 
+    def _available_llm(self, *args, **kwargs):
+        self.available = True
+
+    monkeypatch.setattr("picgen.generate.llm_svg.LLMSVGBackend.__init__", _available_llm)
+
     RecordingDiffusionBackend.last_kwargs = {}
     model = Model(backend="diffusion", timeout_seconds=5, hybrid_llm_svg=True, preprocess_aware_rerank=True)
     assert should_route_to_llm_svg(ABSTRACT_PROMPT)

@@ -158,7 +158,9 @@ def test_build_prompt_routes_category_hints(description: str, category: str | No
     lowered = prompt.lower()
     assert description in prompt
     assert "flat vector illustration" in lowered
-    assert "no text" in lowered
+    assert "unmarked clean surfaces" in lowered
+    assert "blank corners" in lowered
+    assert "watermark" not in lowered
     assert needle in lowered
 
 

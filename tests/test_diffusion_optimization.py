@@ -608,8 +608,10 @@ def test_existing_category_needles_remain_backward_compatible():
         prompt = build_prompt(description).lower()
         assert description in prompt or description.lower() in prompt
         assert needle in prompt
-        assert "no text" in prompt
-        assert "no watermark" in prompt
+        assert "unmarked clean surfaces" in prompt
+        assert "blank corners" in prompt
+        assert "watermark" not in prompt
+        assert "no text" not in prompt
 
 
 def test_stub_backend_does_not_import_network_download_helpers():

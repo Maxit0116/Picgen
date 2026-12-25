@@ -10,6 +10,7 @@ from typing import Any, Iterable
 
 from picgen.eval.score import score_item
 from picgen.generate.diffusion import DiffusionBackend
+from picgen.generate.text_risk import apply_text_risk_penalty, estimate_generation_text_risk
 from picgen.postprocess.metric_opt import (
     MetricOptConfig,
     apply_metric_opt,
@@ -107,6 +108,24 @@ def combine_rerank_score(
         return final
     blended = (a_weight * float(aesthetic) + l_weight * float(alignment)) / total
     return float(blended)
+
+
+def conservative_view_score(metrics: dict[str, Any], base_score: float) -> float:
+    """Prefer candidates that stay strong on both official preprocess views.
+
+    Official eval scores the same SVG with preprocess OFF and ON. Dual-view
+    blending can still pick a raster that looks good on the average but
+    collapses on one official view. Mixing in the weaker view keeps selection
+    closer to the worse of the two reported scores.
+    """
+    raw_view = metrics.get("raw_view") or {}
+    prep_view = metrics.get("preprocessed_view") or {}
+    raw_final = raw_view.get("final")
+    prep_final = prep_view.get("final")
+    if raw_final is None or prep_final is None:
+        return float(base_score)
+    weaker = min(float(raw_final), float(prep_final))
+    return float(0.40 * float(base_score) + 0.60 * weaker)
 
 
 class DiffusionSvgBackend:
@@ -282,6 +301,11 @@ class DiffusionSvgBackend:
                 guard_report.get("needs_resample"),
             )
 
+        raster_risk = estimate_generation_text_risk(
+            working_image,
+            description=description,
+            weights_dir=getattr(self.diffusion, "weights_dir", None),
+        )
         results: list[tuple[str, float, dict[str, Any]]] = []
         for vectorizer in self._active_vectorizers():
             svg, score, metrics = self._process_candidate(
@@ -291,6 +315,7 @@ class DiffusionSvgBackend:
                 questions,
                 vectorizer=vectorizer,
                 guard_report=guard_report,
+                raster_risk=raster_risk,
             )
             results.append((svg, score, metrics))
         return results
@@ -303,6 +328,7 @@ class DiffusionSvgBackend:
         questions: list[dict[str, Any]] | None,
         vectorizer: str = "opencv",
         guard_report: dict[str, Any] | None = None,
+        raster_risk: dict[str, Any] | None = None,
     ) -> tuple[str, float, dict[str, Any]]:
         working_image = image
         if guard_report is None and self.ocr_guard is not None:
@@ -347,8 +373,22 @@ class DiffusionSvgBackend:
             aesthetic_weight=self.aesthetic_weight,
             alignment_weight=self.alignment_weight,
         )
+        if self.preprocess_aware_rerank:
+            score = conservative_view_score(metrics, score)
         if guard_report is not None:
             score = rerank_priority(score, guard_report)
+        text_report = estimate_generation_text_risk(
+            working_image,
+            description=description,
+            weights_dir=getattr(self.diffusion, "weights_dir", None),
+            svg=svg,
+        )
+        if raster_risk is not None:
+            text_report["risk"] = max(
+                float(raster_risk.get("risk") or 0.0),
+                float(text_report.get("risk") or 0.0),
+            )
+        score = apply_text_risk_penalty(score, float(text_report.get("risk") or 0.0))
         ocr_penalty = float(metrics.get("ocr_penalty") or 1.0)
         if self.ocr_penalty_weight is not None and float(self.ocr_penalty_weight) > 0.0:
             score = apply_ocr_rerank_weight(score, ocr_penalty, self.ocr_penalty_weight)
@@ -377,8 +417,11 @@ class DiffusionSvgBackend:
                 "svg_bytes": metrics.get("svg_bytes"),
                 "rerank_backend": metrics.get("rerank_backend"),
                 "dual_view": bool(metrics.get("dual_view")),
+                "text_risk": text_report.get("risk"),
+                "text_risk_source": text_report.get("source"),
             }
         )
+        metrics["text_risk"] = text_report.get("risk")
         return svg, score, metrics
 
     def _score_item_overridden(self) -> bool:
