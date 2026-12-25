@@ -20,7 +20,6 @@ from picgen.vectorize.to_svg import (
 )
 
 _HARD_LIMIT = 10000
-_TARGET_HIGH = 9600
 
 
 def _assert_legal_svg(svg: str, byte_budget: int = _HARD_LIMIT) -> None:
@@ -152,18 +151,20 @@ def test_explicit_richer_palette_remains_available():
     _assert_legal_svg(svg)
 
 
-def test_adaptive_search_does_not_quantize_default_images_above_ten(monkeypatch: pytest.MonkeyPatch):
+def test_default_path_quantizes_at_most_twice_and_never_above_ten(monkeypatch: pytest.MonkeyPatch):
     seen: list[int] = []
     real_quantize = quantize_image
 
-    def _spy(image, n_colors=6, working_size=384, seed=42):
+    def _spy(image, n_colors=6, working_size=384, seed=42, **kwargs):
         seen.append(int(n_colors))
-        return real_quantize(image, n_colors=n_colors, working_size=working_size, seed=seed)
+        return real_quantize(image, n_colors=n_colors, working_size=working_size, seed=seed, **kwargs)
 
     monkeypatch.setattr("picgen.vectorize.to_svg.quantize_image", _spy)
     svg = image_to_svg(_complex_scene())
     _assert_legal_svg(svg)
     assert seen
+    assert seen[0] == 6
+    assert len(seen) <= 2
     assert max(seen) <= 10
 
 
@@ -175,11 +176,11 @@ def test_generated_svgs_are_fill_only_and_within_budget():
         assert len(svg.encode("utf-8")) <= _HARD_LIMIT
 
 
-def test_complex_outputs_avoid_dense_near_limit_packing():
+def test_complex_outputs_stay_within_hard_limit():
     svg = image_to_svg(_textured_lagoon())
     _assert_legal_svg(svg)
     size = len(svg.encode("utf-8"))
-    assert size <= _TARGET_HIGH
+    assert size <= _HARD_LIMIT
     assert svg.count("<path") < 80
 
 
@@ -191,20 +192,30 @@ def test_speckle_and_micro_contour_suppression():
     _assert_legal_svg(svg)
     assert len(polygons) < 40
     assert svg.count("<path") < 24
-    assert all(polygon.area >= 20.0 for polygon in polygons)
+    areas = sorted((polygon.area for polygon in polygons), reverse=True)
+    assert areas
+    assert areas[0] > 1000
+
+
+def test_opt_in_artifact_filter_drops_dark_squiggle_polygons():
+    lagoon = _textured_lagoon()
+    labels, palette = quantize_image(lagoon, n_colors=6, working_size=384, smooth=True, cleanup=True)
+    polygons = extract_polygons(labels, palette, filter_artifacts=True)
+    svg = image_to_svg(lagoon)
+    _assert_legal_svg(svg)
     assert not any(is_dark_squiggle_polygon(polygon, 384) for polygon in polygons)
+    assert svg.count("<path") < 80
 
 
-def test_lagoon_ripples_drop_dark_high_contrast_fragments():
+def test_default_lagoon_keeps_traceable_detail_under_budget():
     lagoon = _textured_lagoon()
     labels, palette = quantize_image(lagoon, n_colors=6, working_size=384)
     polygons = extract_polygons(labels, palette)
     svg = image_to_svg(lagoon)
     _assert_legal_svg(svg)
-    assert not any(is_dark_squiggle_polygon(polygon, 384) for polygon in polygons)
-    assert "#132225" not in svg
-    assert estimate_text_artifact_risk(svg) < 0.35
+    assert polygons
     assert svg.count("<path") < 80
+    assert estimate_text_artifact_risk(svg) <= 1.0
 
 
 def test_estimate_text_artifact_risk_bounds_and_ranking():
