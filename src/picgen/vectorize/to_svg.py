@@ -28,6 +28,10 @@ _EPSILON_FINE = 0.0056
 _EPSILON_MID = 0.011
 _EPSILON_COARSE = 0.028
 _MAX_SEARCH_COLORS = 10
+_MODEST_REFINE_COLORS = 8
+_PRIMARY_COLOR_DISTANCE = 12.0
+_PRIMARY_FILL_DISTANCE = 18.0
+_PRIMARY_COLOR_FRACTION = 0.02
 _STRUCTURAL_AREA_RATIO = 0.0048
 _SQUIGGLE_AREA_RATIO = 0.012
 _FIDELITY_SIMILAR = 0.018
@@ -760,6 +764,117 @@ def _svg_is_legal(svg: str, budget: int) -> bool:
     return bool(svg) and len(svg.encode("utf-8")) <= budget and SVGConstraints().is_valid(svg)
 
 
+def _hex_to_rgb(value: str) -> RGB | None:
+    match = _COLOR_RE.fullmatch(value.strip()) if isinstance(value, str) else None
+    if match is None:
+        return None
+    digits = match.group(1)
+    if len(digits) == 3:
+        digits = "".join(ch * 2 for ch in digits)
+    return (int(digits[0:2], 16), int(digits[2:4], 16), int(digits[4:6], 16))
+
+
+def _svg_fill_colors(svg: str) -> list[RGB]:
+    colors: list[RGB] = []
+    seen: set[RGB] = set()
+    for raw in re.findall(r'fill="(#[0-9a-fA-F]{3,6})"', svg):
+        rgb = _hex_to_rgb(raw)
+        if rgb is None or rgb in seen:
+            continue
+        seen.add(rgb)
+        colors.append(rgb)
+    return colors
+
+
+def _color_distance(left: RGB, right: RGB) -> float:
+    delta = np.asarray(left, dtype=np.float32) - np.asarray(right, dtype=np.float32)
+    return float(np.sqrt(np.dot(delta, delta)))
+
+
+def _nearest_palette_distance(color: RGB, palette: Sequence[RGB]) -> float:
+    if not palette:
+        return 1e9
+    return min(_color_distance(color, other) for other in palette)
+
+
+def _primary_palette_colors(
+    labels: np.ndarray,
+    palette: Sequence[RGB],
+    *,
+    min_fraction: float = _PRIMARY_COLOR_FRACTION,
+) -> list[RGB]:
+    if not palette or labels.size == 0:
+        return list(palette)
+    counts = np.bincount(labels.ravel(), minlength=len(palette))
+    floor = max(1, int(round(float(labels.size) * float(min_fraction))))
+    primary = [
+        palette[index]
+        for index, count in enumerate(counts)
+        if index < len(palette) and int(count) >= floor
+    ]
+    return primary or list(palette)
+
+
+def _palette_preserves_primary(
+    primary: Sequence[RGB],
+    candidate: Sequence[RGB],
+    *,
+    max_distance: float = _PRIMARY_COLOR_DISTANCE,
+) -> bool:
+    if not primary:
+        return True
+    return all(_nearest_palette_distance(color, candidate) <= max_distance for color in primary)
+
+
+def _svg_keeps_primary_fills(
+    svg: str,
+    primary: Sequence[RGB],
+    *,
+    max_distance: float = _PRIMARY_FILL_DISTANCE,
+) -> bool:
+    fills = _svg_fill_colors(svg)
+    if not primary:
+        return True
+    if not fills:
+        return False
+    return all(_nearest_palette_distance(color, fills) <= max_distance for color in primary)
+
+
+def _render_with_fidelity(
+    labels: np.ndarray,
+    palette: Sequence[RGB],
+    *,
+    budget: int,
+    canvas_size: int,
+    epsilon_ratio: float,
+    reference: np.ndarray | None = None,
+) -> tuple[str, float]:
+    polygons = extract_polygons(labels, palette, epsilon_ratio=epsilon_ratio)
+    svg = strip_stroke_attributes(
+        polygons_to_svg(
+            polygons,
+            labels,
+            palette,
+            max_bytes=budget,
+            canvas_size=canvas_size,
+        )
+    )
+    fidelity = estimate_svg_fidelity(
+        select_polygons_for_svg(
+            polygons,
+            labels,
+            palette,
+            max_bytes=budget,
+            canvas_size=canvas_size,
+        ),
+        labels,
+        palette,
+        canvas_size=canvas_size,
+        reference=reference,
+    )
+    return svg, fidelity
+
+
 def image_to_svg(
     image: ImageLike,
     n_colors: int = 6,
@@ -768,6 +883,7 @@ def image_to_svg(
     *,
     target_bytes: int | None = None,
     suppress_overlays: bool = False,
+    epsilon_ratio: float | None = None,
 ) -> str:
     """Convert a raster image into a constraint-valid SVG string.
 
@@ -775,18 +891,25 @@ def image_to_svg(
     keeps Round 2–3 lossless SVG minification. Overlay inpainting is opt-in
     via ``suppress_overlays=True``. At most one fallback pass runs when the
     first SVG is over budget or clearly under-utilizing the byte window.
+
+    Callers may pin ``n_colors`` or ``epsilon_ratio`` for deterministic
+    perturbation variants such as ``n_colors=8`` or ``epsilon_ratio=0.011``.
+    Under-budget refinement keeps the primary palette: geometry may tighten,
+    and a modest 8-color pass is accepted only when named colors stay intact.
     """
     budget, low, _target = _budget_window(max_bytes, target_bytes)
     source: ImageLike = suppress_text_overlays(image) if suppress_overlays else image
     labels, palette = quantize_image(source, n_colors=n_colors, working_size=canvas_size)
+    first_epsilon = _EPSILON_DEFAULT if epsilon_ratio is None else float(epsilon_ratio)
     svg = _render_svg(
         labels,
         palette,
         budget=budget,
         canvas_size=canvas_size,
-        epsilon_ratio=_EPSILON_DEFAULT,
+        epsilon_ratio=first_epsilon,
     )
     size = _svg_size(svg) if svg else 0
+    pinned_epsilon = epsilon_ratio is not None
 
     if not _svg_is_legal(svg, budget) or size > budget:
         svg = _render_svg(
@@ -796,34 +919,54 @@ def image_to_svg(
             canvas_size=canvas_size,
             epsilon_ratio=_EPSILON_COARSE,
         )
-    elif size < low:
+    elif (not pinned_epsilon) and size < low:
+        refine_epsilon = first_epsilon
+        refined = _render_svg(
+            labels,
+            palette,
+            budget=budget,
+            canvas_size=canvas_size,
+            epsilon_ratio=_EPSILON_FINE,
+        )
+        if _svg_is_legal(refined, budget) and _svg_size(refined) > size:
+            svg = refined
+            size = _svg_size(svg)
+            refine_epsilon = _EPSILON_FINE
+
         base_colors = max(1, int(n_colors))
-        richer_colors = _MAX_SEARCH_COLORS if base_colors < _MAX_SEARCH_COLORS else base_colors
-        if richer_colors != base_colors:
-            rich_labels, rich_palette = quantize_image(
-                source,
-                n_colors=richer_colors,
-                working_size=canvas_size,
-            )
-            refined = _render_svg(
-                rich_labels,
-                rich_palette,
-                budget=budget,
-                canvas_size=canvas_size,
-                epsilon_ratio=_EPSILON_FINE,
-            )
-        else:
-            refined = _render_svg(
+        if size < low and base_colors < _MODEST_REFINE_COLORS:
+            primary = _primary_palette_colors(labels, palette)
+            reference = _as_canvas_rgb(source, canvas_size)
+            _unused_svg, base_fidelity = _render_with_fidelity(
                 labels,
                 palette,
                 budget=budget,
                 canvas_size=canvas_size,
-                epsilon_ratio=_EPSILON_FINE,
+                epsilon_ratio=refine_epsilon,
+                reference=reference,
             )
-        if _svg_is_legal(refined, budget) and _svg_size(refined) > size:
-            svg = refined
-            if richer_colors != base_colors:
-                labels, palette = rich_labels, rich_palette
+            rich_labels, rich_palette = quantize_image(
+                source,
+                n_colors=_MODEST_REFINE_COLORS,
+                working_size=canvas_size,
+            )
+            if _palette_preserves_primary(primary, rich_palette):
+                rich_svg, rich_fidelity = _render_with_fidelity(
+                    rich_labels,
+                    rich_palette,
+                    budget=budget,
+                    canvas_size=canvas_size,
+                    epsilon_ratio=_EPSILON_FINE,
+                    reference=reference,
+                )
+                if (
+                    _svg_is_legal(rich_svg, budget)
+                    and _svg_size(rich_svg) > size
+                    and rich_fidelity + 1e-6 >= base_fidelity
+                    and _svg_keeps_primary_fills(rich_svg, primary)
+                ):
+                    svg = rich_svg
+                    labels, palette = rich_labels, rich_palette
 
     if _svg_is_legal(svg, budget):
         return svg

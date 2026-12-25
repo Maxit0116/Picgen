@@ -25,7 +25,8 @@ _RARE_COLOR_FRACTION = 0.0018
 _FRAGMENT_MEDIAN_AREA = 480.0
 _FRAGMENT_MIN_COMPONENTS = 8
 _FRAGMENT_COLOR_DISTANCE = 34.0
-_CLOSE_COLOR_DISTANCE = 20.0
+_CLOSE_COLOR_DISTANCE = 10.0
+_NAMED_COLOR_PALETTE_LIMIT = 6
 _DARK_BLOB_LUMA = 86.0
 _DARK_BLOB_MIN_COMPONENTS = 6
 _DARK_BLOB_MAX_AREA_RATIO = 0.018
@@ -382,8 +383,13 @@ def _merge_close_colors(
     *,
     max_distance: float = _CLOSE_COLOR_DISTANCE,
 ) -> tuple[np.ndarray, list[RGB]]:
-    """Merge palette entries that are too close to survive scoring filters."""
-    if len(palette) <= 2:
+    """Merge palette entries that are too close to survive scoring filters.
+
+    Distinct named/neutral colors such as khaki vs tan sit farther apart than
+    ``_CLOSE_COLOR_DISTANCE``, so they stay separate. Small palettes skip this
+    merge entirely so a 6-color named-color illustration cannot collapse.
+    """
+    if len(palette) <= 2 or len(palette) <= _NAMED_COLOR_PALETTE_LIMIT:
         return labels, palette
 
     merged_labels = labels.copy()
@@ -466,7 +472,8 @@ def _cleanup_quantized(
     cleaned, compacted = _merge_rare_colors(cleaned, compacted)
     cleaned, compacted = _merge_fragmented_colors(cleaned, compacted)
     cleaned, compacted = _absorb_repeated_dark_blobs(cleaned, compacted)
-    cleaned, compacted = _merge_close_colors(cleaned, compacted)
+    if len(compacted) > _NAMED_COLOR_PALETTE_LIMIT:
+        cleaned, compacted = _merge_close_colors(cleaned, compacted)
     cleaned = _median_labels(cleaned)
     cleaned = _absorb_small_components(cleaned, _MIN_COMPONENT_AREA)
     cleaned, compacted = _compact_palette(cleaned, compacted)
@@ -572,8 +579,11 @@ def quantize_image(
     repeated calls on the same image yield identical labels and colors.
 
     The default path keeps Round 0 fidelity: no bilateral smoothing and no
-    rare-color / dark-blob cleanup. Pass ``smooth=True`` and/or
-    ``cleanup=True`` to opt into the heavier Round 2–3 filters.
+    rare-color / dark-blob cleanup. Close-color merging stays off unless
+    ``cleanup=True``, and even then palettes of six or fewer colors keep
+    distinct named hues such as khaki, beige, tan, grey, and azure.
+    Pass ``smooth=True`` and/or ``cleanup=True`` to opt into the heavier
+    Round 2–3 filters.
     """
     if n_colors < 1:
         raise ValueError("n_colors must be at least 1")
