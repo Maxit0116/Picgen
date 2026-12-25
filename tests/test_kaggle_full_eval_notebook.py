@@ -100,10 +100,9 @@ def test_kaggle_full_eval_notebook_includes_round0_sd_turbo_baseline():
     configs = _phase_a_configs()
     names = [cfg["name"] for cfg in configs]
     assert names == [
-        "sd-turbo-baseline",
-        "sd-turbo-c4",
-        "sd-turbo-c4-preon",
-        "sdxl-turbo-clean",
+        "sd-turbo-r5-c2-pg",
+        "sd-turbo-r5-c4-pg",
+        "sdxl-turbo-r5-c4-pg",
     ]
 
     baseline = configs[0]
@@ -112,12 +111,13 @@ def test_kaggle_full_eval_notebook_includes_round0_sd_turbo_baseline():
     flags = list(baseline["flags"])
     assert _flag_value(flags, "--vectorizer") == "opencv"
     assert "--no-preprocess-aware-rerank" in flags
+    assert "--paligemma-rerank" in flags
     assert HARMFUL_PHASE_A_FLAGS.isdisjoint(flags)
     assert "--preprocess-aware-rerank" not in flags
 
     text = _notebook_text()
-    assert "sd-turbo-baseline" in text
-    assert "Round 0 regression gate" in text
+    assert "sd-turbo-r5-c2-pg" in text
+    assert "Round 0" in text
     assert "--require-real-scores" in text
     assert 'WEIGHTS_DIR = Path("/tmp/weights")' in text
     assert "ensure_kaggle_paligemma" in text
@@ -128,32 +128,26 @@ def test_kaggle_full_eval_notebook_round4_phase_a_matrix_is_clean_ablation():
     configs = _phase_a_configs()
     by_name = {cfg["name"]: cfg for cfg in configs}
     assert list(by_name) == [
-        "sd-turbo-baseline",
-        "sd-turbo-c4",
-        "sd-turbo-c4-preon",
-        "sdxl-turbo-clean",
+        "sd-turbo-r5-c2-pg",
+        "sd-turbo-r5-c4-pg",
+        "sdxl-turbo-r5-c4-pg",
     ]
 
     expected = {
-        "sd-turbo-baseline": {
+        "sd-turbo-r5-c2-pg": {
             "system": "sd-turbo",
             "candidates": 2,
             "rerank": "--no-preprocess-aware-rerank",
         },
-        "sd-turbo-c4": {
+        "sd-turbo-r5-c4-pg": {
             "system": "sd-turbo",
             "candidates": 4,
             "rerank": "--no-preprocess-aware-rerank",
         },
-        "sd-turbo-c4-preon": {
-            "system": "sd-turbo",
-            "candidates": 4,
-            "rerank": "--preprocess-aware-rerank",
-        },
-        "sdxl-turbo-clean": {
+        "sdxl-turbo-r5-c4-pg": {
             "system": "sdxl-turbo",
             "candidates": 4,
-            "rerank": "--preprocess-aware-rerank",
+            "rerank": "--no-preprocess-aware-rerank",
         },
     }
     for name, spec in expected.items():
@@ -163,12 +157,8 @@ def test_kaggle_full_eval_notebook_round4_phase_a_matrix_is_clean_ablation():
         assert cfg["candidates"] == spec["candidates"]
         assert _flag_value(flags, "--vectorizer") == "opencv"
         assert spec["rerank"] in flags
-        opposite = (
-            "--preprocess-aware-rerank"
-            if spec["rerank"] == "--no-preprocess-aware-rerank"
-            else "--no-preprocess-aware-rerank"
-        )
-        assert opposite not in flags
+        assert "--paligemma-rerank" in flags
+        assert "--preprocess-aware-rerank" not in flags
         assert HARMFUL_PHASE_A_FLAGS.isdisjoint(flags)
 
     dropped = {"sd-turbo-opt", "sd-turbo-clean", "sdxl-turbo-opt", "ssd-1b-opt"}

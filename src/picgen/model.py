@@ -382,6 +382,7 @@ class Model:
             self.time_budget_s = backend_kwargs.get("time_budget_seconds")
         self.early_stop_score = backend_kwargs.pop("early_stop_score", early_stop_score)
         self.hybrid_llm_svg = bool(backend_kwargs.pop("hybrid_llm_svg", hybrid_llm_svg))
+        # Default stays off so CPU / unit-test runs never load PaliGemma 2 10B.
         self.paligemma_rerank = bool(backend_kwargs.pop("paligemma_rerank", paligemma_rerank))
         self.backend_kwargs = backend_kwargs
         self._wire_metric_opt()
@@ -445,7 +446,7 @@ class Model:
             kwargs["time_budget_seconds"] = self.time_budget_s
         if self.early_stop_score is not None:
             kwargs["early_stop_score"] = self.early_stop_score
-        kwargs["paligemma_rerank"] = self.paligemma_rerank
+        kwargs["paligemma_rerank"] = bool(self.paligemma_rerank)
         return kwargs
 
     def _load_backend(self, backend: str):
@@ -539,6 +540,12 @@ class Model:
         _release_object(llm)
         if hasattr(backend, "_llm"):
             backend._llm = None
+        restore = getattr(inner, "_restore_diffusion_after_scoring", None)
+        if callable(restore):
+            try:
+                restore()
+            except Exception:
+                LOGGER.debug("failed to restore diffusion device during unload", exc_info=True)
         release_accelerator_memory()
 
     def _call_backend(self, prompt: str, questions: list[dict[str, Any]] | None) -> str:

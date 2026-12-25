@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gc
+import inspect
 import logging
 import threading
 import time
@@ -22,6 +24,7 @@ from picgen.postprocess.metric_opt import (
     blend_rerank_views,
     enhance_raster_for_metrics,
     inspect_metric_opt_ocr,
+    score_generation_candidate,
     score_generation_view,
 )
 from picgen.postprocess.ocr_guard import OcrGuardConfig, apply_ocr_guard, rerank_priority
@@ -34,6 +37,14 @@ LOGGER = logging.getLogger("picgen.generate.pipeline")
 _DEFAULT_SCORE_ITEM = score_item
 
 DEFAULT_CANDIDATES = 2
+OCR_HALLUCINATION_CHAR_LIMIT = 4
+OCR_HALLUCINATION_PENALTY_FLOOR = 0.99
+PALIGEMMA_EVAL_ALL_CANDIDATES_MAX = 4
+PALIGEMMA_STRONG_CLEAN_SCORE = 0.70
+VECTORIZE_OCR_PERTURBATIONS: tuple[dict[str, Any], ...] = (
+    {"n_colors": 8, "epsilon_ratio": 0.011},
+    {"n_colors": 8},
+)
 
 
 def _coerce_ocr_guard(value: OcrGuardConfig | bool | None) -> OcrGuardConfig | None:
@@ -132,6 +143,28 @@ def conservative_view_score(metrics: dict[str, Any], base_score: float) -> float
     return float(0.40 * float(base_score) + 0.60 * weaker)
 
 
+def ocr_metrics_are_dirty(metrics: dict[str, Any] | None) -> bool:
+    """True when PaliGemma OCR looks like a hallucination on this view."""
+    payload = metrics or {}
+    chars = int(payload.get("ocr_chars") or 0)
+    penalty_raw = payload.get("ocr_penalty")
+    penalty = 1.0 if penalty_raw is None else float(penalty_raw)
+    return chars > OCR_HALLUCINATION_CHAR_LIMIT or penalty < OCR_HALLUCINATION_PENALTY_FLOOR
+
+
+def dual_view_ocr_clean(
+    raw: dict[str, Any] | None,
+    preprocessed: dict[str, Any] | None,
+) -> bool:
+    """A candidate is OCR-clean only when both official views stay clean."""
+    return not ocr_metrics_are_dirty(raw) and not ocr_metrics_are_dirty(preprocessed)
+
+
+def paligemma_rank_key(ocr_clean: bool, score: float, stage1_score: float = 0.0) -> tuple[int, float, float]:
+    """OCR-clean dual-view candidates always outrank OCR-dirty ones."""
+    return (1 if ocr_clean else 0, float(score), float(stage1_score))
+
+
 class DiffusionSvgBackend:
     """Generate candidate rasters, convert them to SVG, and keep the best score."""
 
@@ -195,6 +228,7 @@ class DiffusionSvgBackend:
         self._constraints = SVGConstraints()
         self.last_metric_stats: list[dict[str, Any]] = []
         self.last_rerank_stats: list[dict[str, Any]] = []
+        self._diffusion_offloaded = False
 
     def release(self) -> None:
         """Free the diffusion pipeline and cached GPU memory."""
@@ -229,6 +263,12 @@ class DiffusionSvgBackend:
             self._reset_completed()
             self.last_metric_stats = []
             self.last_rerank_stats = []
+            if self.paligemma_rerank:
+                return self._generate_paligemma_two_stage(
+                    description,
+                    active_questions,
+                    started=time.perf_counter(),
+                )
             best_svg = None
             best_score = -1.0
             best_index = -1
@@ -458,11 +498,17 @@ class DiffusionSvgBackend:
             "item_id": item_id,
             "apply_preprocess": bool(apply_preprocess),
         }
+        weights_dir = getattr(self.diffusion, "weights_dir", None) or getattr(
+            self.diffusion, "weights_root", None
+        )
+        if weights_dir is not None:
+            kwargs["weights_dir"] = str(weights_dir)
         try:
             return score_item(svg, **kwargs)
         except TypeError:
-            # Older test doubles may not accept apply_preprocess.
+            # Older test doubles may not accept apply_preprocess / weights_dir.
             kwargs.pop("apply_preprocess", None)
+            kwargs.pop("weights_dir", None)
             return score_item(svg, **kwargs)
 
     def _score_view(
@@ -501,11 +547,567 @@ class DiffusionSvgBackend:
         vectorizer: str,
     ) -> dict[str, Any]:
         item_id = f"cand{index}" if vectorizer == "opencv" else f"cand{index}-{vectorizer}"
-        if not self.preprocess_aware_rerank:
-            return self._score_view(svg, description, questions, item_id, apply_preprocess=False)
-        raw = self._score_view(svg, description, questions, item_id, apply_preprocess=False)
-        preprocessed = self._score_view(svg, description, questions, item_id, apply_preprocess=True)
-        return blend_rerank_views(raw, preprocessed)
+        # PaliGemma rerank always inspects both official views so OCR hallucinations
+        # cannot hide behind --no-preprocess-aware-rerank.
+        if self.paligemma_rerank or self.preprocess_aware_rerank:
+            raw = self._score_view(svg, description, questions, item_id, apply_preprocess=False)
+            preprocessed = self._score_view(svg, description, questions, item_id, apply_preprocess=True)
+            return blend_rerank_views(raw, preprocessed)
+        return self._score_view(svg, description, questions, item_id, apply_preprocess=False)
+
+    def _generate_paligemma_two_stage(
+        self,
+        description: str,
+        questions: list[dict[str, Any]] | None,
+        started: float,
+    ) -> str:
+        """Generate every raster, CLIP-rank, then dual-view PaliGemma rerank."""
+        stage1 = self._collect_stage1_candidates(description, questions, started)
+        if not stage1:
+            raise RuntimeError("No valid SVG candidate produced")
+        stage1.sort(key=lambda item: float(item.get("stage1_score") or 0.0), reverse=True)
+        self._prepare_paligemma_scoring()
+        evaluated: list[dict[str, Any]] = []
+        try:
+            evaluated = self._score_stage2_candidates(stage1, description, questions)
+            if evaluated and not any(item.get("ocr_clean") for item in evaluated):
+                evaluated.extend(
+                    self._perturb_top_stage1_candidate(stage1[0], description, questions)
+                )
+        finally:
+            self._restore_diffusion_after_scoring()
+
+        if not evaluated:
+            # Fall back to the Stage-1 CLIP winner if Stage 2 produced nothing.
+            winner = stage1[0]
+            svg = str(winner["svg"])
+            score = float(winner.get("stage1_score") or 0.0)
+            self._record_completed(int(winner["index"]), svg, score)
+            return svg
+
+        winner = max(
+            evaluated,
+            key=lambda item: paligemma_rank_key(
+                bool(item.get("ocr_clean")),
+                float(item.get("score") or 0.0),
+                float(item.get("stage1_score") or 0.0),
+            ),
+        )
+        svg = str(winner["svg"])
+        LOGGER.info(
+            "selected paligemma candidate=%s score=%.4f ocr_clean=%s perturbed=%s",
+            winner.get("index"),
+            float(winner.get("score") or 0.0),
+            bool(winner.get("ocr_clean")),
+            bool(winner.get("perturbed")),
+        )
+        return svg
+
+    def _collect_stage1_candidates(
+        self,
+        description: str,
+        questions: list[dict[str, Any]] | None,
+        started: float,
+    ) -> list[dict[str, Any]]:
+        collected: list[dict[str, Any]] = []
+        for index, image in self._iter_candidate_images(description, started=started):
+            if self._cancel.is_set() and collected:
+                LOGGER.info("generation cancelled during Stage 1 after candidate=%s", index)
+                break
+            working_image, guard_report = self._prepare_working_image(index, image)
+            for vectorizer in self._active_vectorizers():
+                svg = ensure_valid_svg(self._vectorize(working_image, vectorizer))
+                svg = self._maybe_metric_opt_svg(index, svg, working_image, description, vectorizer)
+                stage1_metrics = self._stage1_clip_score(svg, description, questions, index, vectorizer)
+                stage1_score = combine_rerank_score(
+                    stage1_metrics,
+                    aesthetic_weight=self.aesthetic_weight,
+                    alignment_weight=self.alignment_weight,
+                )
+                if self.preprocess_aware_rerank:
+                    stage1_score = conservative_view_score(stage1_metrics, stage1_score)
+                if guard_report is not None:
+                    stage1_score = rerank_priority(stage1_score, guard_report)
+                record = {
+                    "index": index,
+                    "image": working_image,
+                    "svg": svg,
+                    "vectorizer": vectorizer,
+                    "stage1_score": float(stage1_score),
+                    "stage1_metrics": stage1_metrics,
+                    "guard_report": guard_report,
+                    "perturbed": False,
+                }
+                collected.append(record)
+                if self._constraints.is_valid(svg):
+                    self._record_completed(index, svg, float(stage1_score))
+                LOGGER.info(
+                    "stage1 candidate=%s vectorizer=%s clip_score=%.4f bytes=%s",
+                    index,
+                    vectorizer,
+                    stage1_score,
+                    stage1_metrics.get("svg_bytes"),
+                )
+            if self._time_budget_exhausted(started) and collected:
+                LOGGER.info(
+                    "time budget exhausted during Stage 1 after candidate=%s budget=%.3fs",
+                    index,
+                    self.time_budget_seconds,
+                )
+                break
+        return collected
+
+    def _prepare_working_image(self, index: int, image: Any) -> tuple[Any, dict[str, Any] | None]:
+        working_image = image
+        if self.metric_opt.enabled and self.metric_opt.raster_enhance:
+            working_image = enhance_raster_for_metrics(working_image, self.metric_opt)
+        guard_report: dict[str, Any] | None = None
+        if self.ocr_guard is not None:
+            guarded = apply_ocr_guard(working_image, self.ocr_guard)
+            guard_report = guarded.report
+            if guarded.image is not None:
+                working_image = guarded.image
+            LOGGER.info(
+                "ocr_guard candidate=%s risk=%s chars=%s resample=%s",
+                index,
+                guard_report.get("risk"),
+                guard_report.get("detected_chars"),
+                guard_report.get("needs_resample"),
+            )
+        return working_image, guard_report
+
+    def _maybe_metric_opt_svg(
+        self,
+        index: int,
+        svg: str,
+        image: Any,
+        description: str,
+        vectorizer: str,
+    ) -> str:
+        if not self.metric_opt.enabled:
+            return svg
+        svg_cfg = (
+            replace(self.metric_opt, raster_enhance=False)
+            if self.metric_opt.raster_enhance
+            else self.metric_opt
+        )
+        optimized = apply_metric_opt(
+            svg,
+            svg_cfg,
+            image=image,
+            description=description,
+        )
+        self.last_metric_stats.append(
+            {"candidate": index, "vectorizer": vectorizer, **optimized.stats}
+        )
+        return optimized.svg
+
+    def _stage1_clip_score(
+        self,
+        svg: str,
+        description: str,
+        questions: list[dict[str, Any]] | None,
+        index: int,
+        vectorizer: str,
+    ) -> dict[str, Any]:
+        item_id = f"cand{index}" if vectorizer == "opencv" else f"cand{index}-{vectorizer}"
+        # Unit tests often patch score_item / score_generation_view. Keep Stage 1
+        # off those doubles so Stage 2 remains the PaliGemma ranking pass.
+        if self._score_item_overridden():
+            return {
+                "final": 0.0,
+                "aesthetic": 0.0,
+                "vqa": 0.0,
+                "svg_bytes": len(svg.encode("utf-8")),
+                "rerank_backend": "clip_heuristic",
+            }
+        weights_dir = getattr(self.diffusion, "weights_dir", None) or getattr(
+            self.diffusion, "weights_root", None
+        )
+        try:
+            return score_generation_candidate(
+                svg,
+                description=description,
+                questions=questions,
+                item_id=item_id,
+                weights_dir=None if weights_dir is None else str(weights_dir),
+                preprocess_aware_rerank=self.preprocess_aware_rerank,
+            )
+        except Exception:
+            LOGGER.debug("Stage 1 CLIP score failed; keeping generation order", exc_info=True)
+            return {
+                "final": 0.0,
+                "svg_bytes": len(svg.encode("utf-8")),
+                "rerank_backend": "clip_heuristic",
+            }
+
+    def _score_stage2_candidates(
+        self,
+        stage1: list[dict[str, Any]],
+        description: str,
+        questions: list[dict[str, Any]] | None,
+    ) -> list[dict[str, Any]]:
+        evaluated: list[dict[str, Any]] = []
+        eval_all = len(stage1) <= PALIGEMMA_EVAL_ALL_CANDIDATES_MAX or self.candidates <= PALIGEMMA_EVAL_ALL_CANDIDATES_MAX
+        min_eval = len(stage1) if eval_all else min(len(stage1), 2)
+        strong_threshold = (
+            float(self.early_stop_score)
+            if self.early_stop_score is not None
+            else PALIGEMMA_STRONG_CLEAN_SCORE
+        )
+        found_strong_clean = False
+        for candidate in stage1:
+            if self._cancel.is_set() and evaluated:
+                break
+            scored = self._score_paligemma_candidate(candidate, description, questions)
+            evaluated.append(scored)
+            if scored.get("ocr_clean") and float(scored.get("score") or 0.0) >= strong_threshold:
+                found_strong_clean = True
+            if (
+                not eval_all
+                and len(evaluated) >= min_eval
+                and found_strong_clean
+            ):
+                LOGGER.info(
+                    "stage2 early stop after %s candidates; OCR-clean dual-view winner found",
+                    len(evaluated),
+                )
+                break
+        return evaluated
+
+    def _score_paligemma_candidate(
+        self,
+        candidate: dict[str, Any],
+        description: str,
+        questions: list[dict[str, Any]] | None,
+        *,
+        perturbed: bool = False,
+    ) -> dict[str, Any]:
+        svg = str(candidate["svg"])
+        index = int(candidate["index"])
+        vectorizer = str(candidate.get("vectorizer") or "opencv")
+        item_id = f"cand{index}" if vectorizer == "opencv" else f"cand{index}-{vectorizer}"
+        if perturbed:
+            item_id = f"{item_id}-perturb"
+        raw, preprocessed, skipped_vqa = self._paligemma_dual_view_metrics(
+            svg,
+            description,
+            questions,
+            item_id,
+        )
+        metrics = blend_rerank_views(raw, preprocessed)
+        metrics["paligemma_rerank"] = True
+        metrics["dual_view"] = True
+        ocr_clean = dual_view_ocr_clean(raw, preprocessed)
+        score = combine_rerank_score(
+            metrics,
+            aesthetic_weight=self.aesthetic_weight,
+            alignment_weight=self.alignment_weight,
+        )
+        score = conservative_view_score(metrics, score)
+        guard_report = candidate.get("guard_report")
+        if guard_report is not None:
+            score = rerank_priority(score, guard_report)
+        ocr_penalty = float(metrics.get("ocr_penalty") or 1.0)
+        if self.ocr_penalty_weight is not None and float(self.ocr_penalty_weight) > 0.0:
+            score = apply_ocr_rerank_weight(score, ocr_penalty, self.ocr_penalty_weight)
+        if not ocr_clean:
+            # Keep dirty candidates selectable only when every option is dirty.
+            score = float(score) * 0.01
+        text_report = self._maybe_text_risk(candidate.get("image"), description, svg)
+        if self.text_risk_penalty_strength > 0.0:
+            score = apply_text_risk_penalty(
+                score,
+                float(text_report.get("risk") or 0.0),
+                strength=self.text_risk_penalty_strength,
+            )
+        metrics = dict(metrics)
+        metrics["vectorizer"] = vectorizer
+        metrics["rerank_score"] = score
+        metrics["preprocess_aware_rerank"] = self.preprocess_aware_rerank
+        metrics["ocr_clean"] = ocr_clean
+        metrics["skipped_vqa"] = skipped_vqa
+        metrics["raw_ocr_chars"] = raw.get("ocr_chars")
+        metrics["preprocessed_ocr_chars"] = preprocessed.get("ocr_chars")
+        self.last_rerank_stats.append(
+            {
+                "candidate": index,
+                "vectorizer": vectorizer,
+                "score": score,
+                "final": metrics.get("final"),
+                "aesthetic": metrics.get("aesthetic"),
+                "vqa": metrics.get("vqa"),
+                "vqa_adjusted": metrics.get("vqa_adjusted"),
+                "ocr_penalty": metrics.get("ocr_penalty"),
+                "ocr_chars": metrics.get("ocr_chars"),
+                "ocr_clean": ocr_clean,
+                "apply_preprocess": True,
+                "svg_bytes": metrics.get("svg_bytes") or len(svg.encode("utf-8")),
+                "rerank_backend": metrics.get("rerank_backend") or "paligemma",
+                "dual_view": True,
+                "perturbed": perturbed,
+                "skipped_vqa": skipped_vqa,
+                "text_risk": text_report.get("risk"),
+                "text_risk_source": text_report.get("source"),
+            }
+        )
+        if self._constraints.is_valid(svg):
+            self._record_completed(index, svg, float(score) if ocr_clean else float(score) - 1.0)
+        LOGGER.info(
+            "stage2 candidate=%s vectorizer=%s score=%.4f ocr_clean=%s raw_ocr=%s prep_ocr=%s skipped_vqa=%s",
+            index,
+            vectorizer,
+            score,
+            ocr_clean,
+            raw.get("ocr_chars"),
+            preprocessed.get("ocr_chars"),
+            skipped_vqa,
+        )
+        return {
+            **candidate,
+            "svg": svg,
+            "score": float(score),
+            "metrics": metrics,
+            "ocr_clean": ocr_clean,
+            "perturbed": perturbed,
+            "raw_view": raw,
+            "preprocessed_view": preprocessed,
+        }
+
+    def _paligemma_dual_view_metrics(
+        self,
+        svg: str,
+        description: str,
+        questions: list[dict[str, Any]] | None,
+        item_id: str,
+    ) -> tuple[dict[str, Any], dict[str, Any], bool]:
+        skipped_vqa = False
+        if not self._score_item_overridden():
+            raw_ocr = self._detect_svg_ocr(svg, apply_preprocess=False)
+            prep_ocr = self._detect_svg_ocr(svg, apply_preprocess=True)
+            if ocr_metrics_are_dirty(raw_ocr) or ocr_metrics_are_dirty(prep_ocr):
+                skipped_vqa = True
+                raw = self._ocr_only_metrics(svg, raw_ocr, apply_preprocess=False)
+                preprocessed = self._ocr_only_metrics(svg, prep_ocr, apply_preprocess=True)
+                return raw, preprocessed, skipped_vqa
+        raw = self._call_score_item(svg, description, questions, item_id, apply_preprocess=False)
+        raw = dict(raw)
+        raw.setdefault("apply_preprocess", False)
+        raw.setdefault("rerank_backend", "paligemma")
+        preprocessed = self._call_score_item(
+            svg, description, questions, item_id, apply_preprocess=True
+        )
+        preprocessed = dict(preprocessed)
+        preprocessed.setdefault("apply_preprocess", True)
+        preprocessed.setdefault("rerank_backend", "paligemma")
+        return raw, preprocessed, skipped_vqa
+
+    def _ocr_only_metrics(
+        self,
+        svg: str,
+        ocr: dict[str, Any],
+        *,
+        apply_preprocess: bool,
+    ) -> dict[str, Any]:
+        chars = int(ocr.get("ocr_chars") or ocr.get("detected_chars") or 0)
+        penalty = float(ocr.get("ocr_penalty") if ocr.get("ocr_penalty") is not None else ocr.get("penalty") or 0.0)
+        return {
+            "final": 0.0,
+            "aesthetic": 0.0,
+            "vqa": 0.0,
+            "vqa_adjusted": 0.0,
+            "ocr_penalty": penalty,
+            "ocr_chars": chars,
+            "ocr_source": ocr.get("ocr_source") or ocr.get("source") or "paligemma",
+            "svg_bytes": len(svg.encode("utf-8")),
+            "apply_preprocess": bool(apply_preprocess),
+            "rerank_backend": "paligemma",
+        }
+
+    def _detect_svg_ocr(self, svg: str, *, apply_preprocess: bool) -> dict[str, Any]:
+        from picgen.eval.ocr import detect_text
+        from picgen.eval.preprocess import preprocess_image
+        from picgen.eval.score import RENDER_SIZE
+        from picgen.svg.render import svg_to_png
+
+        weights_dir = getattr(self.diffusion, "weights_dir", None) or getattr(
+            self.diffusion, "weights_root", None
+        )
+        try:
+            image = svg_to_png(svg, width=RENDER_SIZE, height=RENDER_SIZE, validate=False)
+            if apply_preprocess:
+                image = preprocess_image(image)
+            detection = detect_text(
+                image,
+                weights_dir=None if weights_dir is None else str(weights_dir),
+            )
+        except Exception:
+            LOGGER.debug("dual-view OCR probe failed", exc_info=True)
+            return {"ocr_chars": 0, "ocr_penalty": 1.0, "detected_chars": 0, "penalty": 1.0}
+        return {
+            "ocr_chars": int(detection.get("detected_chars") or 0),
+            "ocr_penalty": float(detection.get("penalty") or 0.0),
+            "detected_chars": int(detection.get("detected_chars") or 0),
+            "penalty": float(detection.get("penalty") or 0.0),
+            "ocr_source": detection.get("source"),
+            "source": detection.get("source"),
+            "text": detection.get("text") or "",
+        }
+
+    def _perturb_top_stage1_candidate(
+        self,
+        candidate: dict[str, Any],
+        description: str,
+        questions: list[dict[str, Any]] | None,
+    ) -> list[dict[str, Any]]:
+        extras: list[dict[str, Any]] = []
+        image = candidate.get("image")
+        vectorizer = str(candidate.get("vectorizer") or "opencv")
+        original_svg = str(candidate.get("svg") or "")
+        if image is None or vectorizer != "opencv":
+            return extras
+        LOGGER.info("all Stage 2 candidates triggered PaliGemma OCR; trying vectorize perturbations")
+        for params in VECTORIZE_OCR_PERTURBATIONS:
+            perturbed_svg = self._vectorize_perturbed(image, params)
+            if not perturbed_svg:
+                continue
+            perturbed_svg = ensure_valid_svg(perturbed_svg)
+            if perturbed_svg == original_svg or not self._constraints.is_valid(perturbed_svg):
+                continue
+            scored = self._score_paligemma_candidate(
+                {**candidate, "svg": perturbed_svg, "perturbed": True},
+                description,
+                questions,
+                perturbed=True,
+            )
+            extras.append(scored)
+            if scored.get("ocr_clean"):
+                LOGGER.info("perturbation %s recovered an OCR-clean dual-view candidate", params)
+                break
+        return extras
+
+    def _vectorize_perturbed(self, image: Any, params: dict[str, Any]) -> str | None:
+        converter = image_to_svg
+        accepted: dict[str, Any] = {}
+        try:
+            signature = inspect.signature(converter)
+            var_keyword = any(
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in signature.parameters.values()
+            )
+            for key, value in params.items():
+                if var_keyword or key in signature.parameters:
+                    accepted[key] = value
+        except (TypeError, ValueError):
+            accepted = dict(params)
+        try:
+            if accepted:
+                return converter(image, **accepted)
+            return converter(image)
+        except TypeError:
+            if "n_colors" in params:
+                try:
+                    return converter(image, n_colors=params["n_colors"])
+                except TypeError:
+                    pass
+            try:
+                return converter(image)
+            except Exception:
+                LOGGER.debug("perturbed vectorize failed", exc_info=True)
+                return None
+        except Exception:
+            LOGGER.debug("perturbed vectorize failed", exc_info=True)
+            return None
+
+    def _prepare_paligemma_scoring(self) -> None:
+        """Free diffusion VRAM, then reuse the process-wide PaliGemma singleton."""
+        self._empty_accelerator_cache()
+        self._offload_diffusion_to_cpu()
+        weights_dir = getattr(self.diffusion, "weights_dir", None) or getattr(
+            self.diffusion, "weights_root", None
+        )
+        try:
+            from picgen.eval.paligemma_loader import load_paligemma
+
+            load_paligemma(None if weights_dir is None else str(weights_dir))
+        except Exception:
+            LOGGER.debug("PaliGemma singleton preload skipped", exc_info=True)
+        self._empty_accelerator_cache()
+
+    def _restore_diffusion_after_scoring(self) -> None:
+        self._restore_diffusion_device()
+        self._empty_accelerator_cache()
+
+    def _offload_diffusion_to_cpu(self) -> None:
+        pipe = getattr(self.diffusion, "_pipe", None)
+        if pipe is None:
+            return
+        to_method = getattr(pipe, "to", None)
+        if not callable(to_method):
+            return
+        try:
+            import torch
+
+            if not torch.cuda.is_available():
+                return
+        except Exception:
+            return
+        try:
+            to_method("cpu")
+            self._diffusion_offloaded = True
+            LOGGER.info("moved diffusion pipeline to CPU before PaliGemma scoring")
+        except Exception:
+            LOGGER.debug("failed to move diffusion pipeline to CPU", exc_info=True)
+            releaser = getattr(self.diffusion, "unload", None) or getattr(self.diffusion, "release", None)
+            if callable(releaser):
+                try:
+                    releaser()
+                    self._diffusion_offloaded = False
+                except Exception:
+                    LOGGER.debug("failed to unload diffusion pipeline", exc_info=True)
+        self._empty_accelerator_cache()
+
+    def _restore_diffusion_device(self) -> None:
+        if not self._diffusion_offloaded:
+            return
+        pipe = getattr(self.diffusion, "_pipe", None)
+        device = getattr(self.diffusion, "device", None)
+        self._diffusion_offloaded = False
+        if pipe is None or not device:
+            return
+        to_method = getattr(pipe, "to", None)
+        if not callable(to_method):
+            return
+        try:
+            to_method(device)
+            LOGGER.info("restored diffusion pipeline to %s after PaliGemma scoring", device)
+        except Exception:
+            LOGGER.debug("failed to restore diffusion pipeline; next generate() will reload", exc_info=True)
+            releaser = getattr(self.diffusion, "unload", None) or getattr(self.diffusion, "release", None)
+            if callable(releaser):
+                try:
+                    releaser()
+                except Exception:
+                    LOGGER.debug("failed to unload diffusion pipeline after restore error", exc_info=True)
+
+    def _empty_accelerator_cache(self) -> None:
+        gc.collect()
+        try:
+            import torch
+        except ImportError:
+            return
+        cuda = getattr(torch, "cuda", None)
+        if cuda is None:
+            return
+        try:
+            if cuda.is_available():
+                empty_cache = getattr(cuda, "empty_cache", None)
+                if callable(empty_cache):
+                    empty_cache()
+                ipc_collect = getattr(cuda, "ipc_collect", None)
+                if callable(ipc_collect):
+                    ipc_collect()
+        except Exception:
+            LOGGER.debug("CUDA cache cleanup failed", exc_info=True)
 
     def _vectorize(self, image: Any, vectorizer: str) -> str:
         if vectorizer == "vtracer":

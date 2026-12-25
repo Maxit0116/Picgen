@@ -181,6 +181,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Pool an offline LLM/geometric SVG with diffusion candidates when routing matches",
     )
+    parser.add_argument(
+        "--paligemma-rerank",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Use live PaliGemma 2 10B dual-view candidate rerank during generation "
+            "(default: off so CPU / unit tests never load the 10B scorer)"
+        ),
+    )
     parser.add_argument("--aesthetic-weight", type=float, default=None)
     parser.add_argument("--alignment-weight", type=float, default=None)
     parser.add_argument("--ocr-weight", type=float, default=None)
@@ -625,6 +634,7 @@ def generate_system_svg(
         "dual_vectorizer": bool(getattr(args, "dual_vectorizer", False)),
         "hybrid_llm_svg": bool(getattr(args, "hybrid_llm_svg", False)),
         "metric_opt_raster_enhance": bool(getattr(args, "metric_opt_raster_enhance", False)),
+        "paligemma_rerank": bool(getattr(args, "paligemma_rerank", False)),
     }
     if getattr(args, "aesthetic_weight", None) is not None:
         model_kwargs["aesthetic_weight"] = args.aesthetic_weight
@@ -826,6 +836,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Preprocess-aware rerank: `{'on' if report.get('preprocess_aware_rerank', True) else 'off'}`",
         f"- Dual vectorizer: `{'on' if report.get('dual_vectorizer') else 'off'}`",
         f"- Hybrid LLM SVG: `{'on' if report.get('hybrid_llm_svg') else 'off'}`",
+        f"- PaliGemma rerank: `{'on' if report.get('paligemma_rerank') else 'off'}`",
         f"- Weights: `{report.get('weights_dir')}`",
         f"- Limit per dataset: `{report['limit'] if report.get('limit') is not None else 'none'}`",
         "",
@@ -1122,14 +1133,19 @@ def recover_ocr_diagnostics(
         if svg_path:
             svg = Path(str(svg_path))
             png_candidates.extend([svg.with_suffix(".png"), svg.parent / f"{svg.stem}.png"])
+        apply_preprocess = bool(enriched.get("apply_preprocess"))
         for png in png_candidates:
             if not png.is_file():
                 continue
             try:
                 from PIL import Image
                 from picgen.eval.ocr import detect_text
+                from picgen.eval.preprocess import preprocess_image
 
-                detection = detect_text(Image.open(png), weights_dir=weights_dir)
+                image = Image.open(png)
+                if apply_preprocess:
+                    image = preprocess_image(image)
+                detection = detect_text(image, weights_dir=weights_dir)
             except Exception:
                 continue
             detected = detection.get("text") or ""
@@ -1252,6 +1268,7 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
         "preprocess_aware_rerank": bool(getattr(args, "preprocess_aware_rerank", True)),
         "dual_vectorizer": bool(getattr(args, "dual_vectorizer", False)),
         "hybrid_llm_svg": bool(getattr(args, "hybrid_llm_svg", False)),
+        "paligemma_rerank": bool(getattr(args, "paligemma_rerank", False)),
         "aesthetic_weight": getattr(args, "aesthetic_weight", None),
         "alignment_weight": getattr(args, "alignment_weight", None),
         "ocr_weight": getattr(args, "ocr_weight", None),

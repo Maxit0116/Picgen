@@ -192,6 +192,64 @@ def test_sd_turbo_baseline_cli_recipe_keeps_later_optional_flags_off():
     assert run_kaggle_eval.SD_TURBO_BASELINE_CLI_GAPS
 
 
+def test_parse_args_paligemma_rerank_defaults_off_and_toggles():
+    default = run_kaggle_eval.parse_args([])
+    assert default.paligemma_rerank is False
+    enabled = run_kaggle_eval.parse_args(["--paligemma-rerank"])
+    assert enabled.paligemma_rerank is True
+    disabled = run_kaggle_eval.parse_args(["--no-paligemma-rerank"])
+    assert disabled.paligemma_rerank is False
+
+
+def test_recover_ocr_diagnostics_preprocesses_png_when_scoring_used_preprocess(tmp_path: Path, monkeypatch):
+    from PIL import Image
+
+    svg_path = tmp_path / "item.svg"
+    png_path = tmp_path / "item.png"
+    svg_path.write_text("<svg xmlns='http://www.w3.org/2000/svg'></svg>", encoding="utf-8")
+    Image.new("RGB", (24, 24), "white").save(png_path)
+    seen = {"preprocess": 0, "detect_sizes": []}
+
+    def fake_preprocess(image, config=None):
+        seen["preprocess"] += 1
+        return Image.new("RGB", (12, 12), "black")
+
+    def fake_detect(image, weights_dir=None):
+        seen["detect_sizes"].append(image.size)
+        return {"text": "PREPTEXT", "detected_chars": 8, "penalty": 0.2, "source": "paligemma"}
+
+    monkeypatch.setattr("picgen.eval.preprocess.preprocess_image", fake_preprocess)
+    monkeypatch.setattr("picgen.eval.ocr.detect_text", fake_detect)
+
+    recovered = run_kaggle_eval.recover_ocr_diagnostics(
+        {
+            "id": "item",
+            "svg_path": str(svg_path),
+            "ocr_penalty": 0.2,
+            "ocr_chars": 8,
+            "apply_preprocess": True,
+        }
+    )
+    assert seen["preprocess"] == 1
+    assert seen["detect_sizes"] == [(12, 12)]
+    assert recovered["ocr_text"] == "PREPTEXT"
+    assert recovered["ocr_chars"] == 8
+
+    seen["preprocess"] = 0
+    seen["detect_sizes"] = []
+    raw = run_kaggle_eval.recover_ocr_diagnostics(
+        {
+            "id": "item",
+            "svg_path": str(svg_path),
+            "ocr_penalty": 0.2,
+            "apply_preprocess": False,
+        }
+    )
+    assert seen["preprocess"] == 0
+    assert seen["detect_sizes"] == [(24, 24)]
+    assert raw["ocr_text"] == "PREPTEXT"
+
+
 def test_resolve_weights_dir_searches_tmp_weights():
     source = Path(run_kaggle_eval.__file__).read_text(encoding="utf-8")
     assert '"/tmp/weights"' in source
