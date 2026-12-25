@@ -437,6 +437,8 @@ def test_num_candidates_alias_and_default_signature(monkeypatch):
     assert default.preprocess_aware_rerank is True
     assert default.dual_vectorizer is False
     assert default.vectorizers == ("opencv",)
+    assert default.text_risk_penalty is False
+    assert default.text_risk_penalty_strength == 0.0
 
 
 def test_metric_opt_raster_enhance_is_off_by_default():

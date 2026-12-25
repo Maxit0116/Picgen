@@ -10,7 +10,11 @@ from typing import Any, Iterable
 
 from picgen.eval.score import score_item
 from picgen.generate.diffusion import DiffusionBackend
-from picgen.generate.text_risk import apply_text_risk_penalty, estimate_generation_text_risk
+from picgen.generate.text_risk import (
+    DEFAULT_TEXT_RISK_PENALTY_STRENGTH,
+    apply_text_risk_penalty,
+    estimate_generation_text_risk,
+)
 from picgen.postprocess.metric_opt import (
     MetricOptConfig,
     apply_metric_opt,
@@ -149,6 +153,8 @@ class DiffusionSvgBackend:
         time_budget_seconds: float | None = None,
         num_candidates: int | None = None,
         paligemma_rerank: bool = False,
+        text_risk_penalty: bool = False,
+        text_risk_penalty_strength: float | None = None,
         **kwargs: Any,
     ) -> None:
         resolved_candidates = candidates if num_candidates is None else num_candidates
@@ -158,6 +164,15 @@ class DiffusionSvgBackend:
         self.metric_opt = _coerce_metric_opt(metric_opt)
         self.preprocess_aware_rerank = bool(preprocess_aware_rerank)
         self.paligemma_rerank = bool(paligemma_rerank)
+        self.text_risk_penalty = bool(text_risk_penalty)
+        if text_risk_penalty_strength is None:
+            self.text_risk_penalty_strength = (
+                DEFAULT_TEXT_RISK_PENALTY_STRENGTH if self.text_risk_penalty else 0.0
+            )
+        else:
+            self.text_risk_penalty_strength = max(0.0, float(text_risk_penalty_strength))
+            if self.text_risk_penalty_strength > 0.0:
+                self.text_risk_penalty = True
         self.aesthetic_weight = None if aesthetic_weight is None else float(aesthetic_weight)
         self.alignment_weight = None if alignment_weight is None else float(alignment_weight)
         self.ocr_penalty_weight = None if ocr_penalty_weight is None else float(ocr_penalty_weight)
@@ -301,11 +316,6 @@ class DiffusionSvgBackend:
                 guard_report.get("needs_resample"),
             )
 
-        raster_risk = estimate_generation_text_risk(
-            working_image,
-            description=description,
-            weights_dir=getattr(self.diffusion, "weights_dir", None),
-        )
         results: list[tuple[str, float, dict[str, Any]]] = []
         for vectorizer in self._active_vectorizers():
             svg, score, metrics = self._process_candidate(
@@ -315,7 +325,6 @@ class DiffusionSvgBackend:
                 questions,
                 vectorizer=vectorizer,
                 guard_report=guard_report,
-                raster_risk=raster_risk,
             )
             results.append((svg, score, metrics))
         return results
@@ -328,7 +337,6 @@ class DiffusionSvgBackend:
         questions: list[dict[str, Any]] | None,
         vectorizer: str = "opencv",
         guard_report: dict[str, Any] | None = None,
-        raster_risk: dict[str, Any] | None = None,
     ) -> tuple[str, float, dict[str, Any]]:
         working_image = image
         if guard_report is None and self.ocr_guard is not None:
@@ -377,18 +385,13 @@ class DiffusionSvgBackend:
             score = conservative_view_score(metrics, score)
         if guard_report is not None:
             score = rerank_priority(score, guard_report)
-        text_report = estimate_generation_text_risk(
-            working_image,
-            description=description,
-            weights_dir=getattr(self.diffusion, "weights_dir", None),
-            svg=svg,
-        )
-        if raster_risk is not None:
-            text_report["risk"] = max(
-                float(raster_risk.get("risk") or 0.0),
+        text_report = self._maybe_text_risk(working_image, description, svg)
+        if self.text_risk_penalty_strength > 0.0:
+            score = apply_text_risk_penalty(
+                score,
                 float(text_report.get("risk") or 0.0),
+                strength=self.text_risk_penalty_strength,
             )
-        score = apply_text_risk_penalty(score, float(text_report.get("risk") or 0.0))
         ocr_penalty = float(metrics.get("ocr_penalty") or 1.0)
         if self.ocr_penalty_weight is not None and float(self.ocr_penalty_weight) > 0.0:
             score = apply_ocr_rerank_weight(score, ocr_penalty, self.ocr_penalty_weight)
@@ -423,6 +426,20 @@ class DiffusionSvgBackend:
         )
         metrics["text_risk"] = text_report.get("risk")
         return svg, score, metrics
+
+    def _text_risk_enabled(self) -> bool:
+        return bool(self.text_risk_penalty) and float(self.text_risk_penalty_strength) > 0.0
+
+    def _maybe_text_risk(self, image: Any, description: str, svg: str) -> dict[str, Any]:
+        """Estimate watermark risk at most once per candidate, and only when opted in."""
+        if not self._text_risk_enabled():
+            return {"risk": 0.0, "source": "disabled"}
+        return estimate_generation_text_risk(
+            image,
+            description=description,
+            weights_dir=getattr(self.diffusion, "weights_dir", None),
+            svg=svg,
+        )
 
     def _score_item_overridden(self) -> bool:
         return score_item is not _DEFAULT_SCORE_ITEM

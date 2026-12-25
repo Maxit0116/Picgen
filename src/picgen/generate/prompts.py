@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import re
 
-# SD-Turbo runs at guidance 0, so the negative prompt is ignored. Keep OCR-bait
-# tokens such as "text" / "watermark" out of the positive prompt; those words
-# otherwise leak into the raster and collapse the official OCR penalty.
+# SD-Turbo / SDXL-Turbo run at guidance 0, so the negative prompt is ignored.
+# Keep concise OCR-suppression terms in the positive prompt. Stay well under
+# CLIP's 77-token limit so category and composition directives are never cut.
 STYLE_SUFFIX = (
     "flat vector illustration, solid fills, hard edges, clean geometric shapes, "
-    "simple composition, limited color palette, unmarked clean surfaces, "
-    "blank corners, unlabeled picture, empty margins, no people, no faces"
+    "simple composition, limited color palette, no text, no letters, no watermark, "
+    "no caption, no people, no faces"
 )
 
 NEGATIVE_PROMPT = (
@@ -251,76 +251,62 @@ _CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+# Concise Round 0 extras: high-signal category / composition directives that
+# must survive CLIP's 77-token window together with STYLE_SUFFIX.
 _CATEGORY_PROMPT_EXTRAS: dict[str, tuple[str, ...]] = {
     "landscapes": (
         "wide establishing landscape",
         "clear horizon and layered depth",
         "simple sky and ground planes",
         "natural limited palette",
-        "bold readable landforms",
-        "the named place fills the frame",
     ),
     "abstract": (
         "geometric abstract composition",
-        "bold balanced geometric composition",
-        "harmonious color palette",
-        "clean layered shapes",
-        "gallery-grade graphic design",
+        "bold flat color blocks",
         "no scenery, shapes only",
         "balanced negative space",
-        "the named shapes and colors are unmistakable",
     ),
     "fashion": (
         "isolated garment only",
-        "clean centered garment or accessory illustration",
-        "vibrant cohesive colors",
-        "crisp bold silhouette",
-        "uncluttered studio background",
-        "high figure-ground contrast",
+        "product shot",
+        "empty background",
         "centered clothing item",
-        "the named garment, color, and material are obvious",
     ),
     "animals": (
         "single animal as the clear subject",
         "simple uncluttered background",
         "readable silhouette",
         "centered wildlife illustration",
-        "clean fur or feather shapes",
     ),
     "plants": (
         "botanical illustration",
         "centered plant or flower",
         "simple pot or ground plane",
         "clean leaf shapes",
-        "bold plant silhouette",
     ),
     "food": (
         "plated food still life",
         "simple table surface",
         "appetizing flat colors",
         "centered dish",
-        "clean food silhouette",
     ),
     "tools": (
         "isolated tool product shot",
         "empty background",
         "clear mechanical silhouette",
         "centered object",
-        "high contrast hardware shapes",
     ),
     "vehicles": (
         "side view of the vehicle",
         "simple background",
         "recognizable silhouette",
         "centered transport illustration",
-        "clean body panels",
     ),
     "furniture": (
         "isolated furniture piece",
         "simple empty room or backdrop",
         "clear furniture silhouette",
         "centered object",
-        "uncluttered studio background",
     ),
 }
 
@@ -349,31 +335,6 @@ _CATEGORY_NEGATIVE_EXTRAS: dict[str, tuple[str, ...]] = {
         "postcard caption",
     ),
 }
-
-_MATERIAL_HINTS = (
-    ("corduroy", "visible corduroy wales, ribbed fabric"),
-    ("wool", "soft wool texture in simple flat shapes"),
-    ("silk", "smooth silk sheen"),
-    ("linen", "light linen cloth"),
-    ("denim", "denim cloth"),
-    ("leather", "smooth leather"),
-    ("satin", "smooth satin cloth"),
-    ("faux fur", "faux fur collar clearly visible"),
-    ("tassel", "tassel trim clearly visible"),
-    ("checkered", "the garment itself has a checker pattern"),
-    ("checker", "the garment itself has a checker pattern"),
-)
-
-_SCENE_HINTS = (
-    ("starlit", "night sky with visible stars"),
-    ("snow-covered", "snow resting on the peaks"),
-    ("snowy", "snow covering the ground"),
-    ("cloudy sky", "broad cloudy sky above the scene"),
-    ("lagoon", "a clearly readable lagoon"),
-    ("lighthouse", "a readable lighthouse silhouette"),
-    ("dusk", "dusk lighting"),
-    ("plain", "wide empty landscape, open horizon"),
-)
 
 
 def _normalize_category(category: str | None) -> str | None:
@@ -413,10 +374,6 @@ def classify_category(description: str, category: str | None = None) -> str:
     return best_name
 
 
-def _subject_lock(text: str) -> str:
-    return f"accurate depiction of {text}, every named object color and material is visible"
-
-
 def build_prompt(description: str, category: str | None = None) -> str:
     """Wrap a user description with a flat vector illustration style."""
     text = "" if description is None else str(description).strip()
@@ -427,19 +384,19 @@ def build_prompt(description: str, category: str | None = None) -> str:
             extras.extend(_CATEGORY_PROMPT_EXTRAS[routed])
         return ", ".join(extras)
 
-    extras = [_subject_lock(text), STYLE_SUFFIX]
+    extras = [STYLE_SUFFIX]
     lowered = text.lower()
     routed = classify_category(text, category)
     if routed in _CATEGORY_PROMPT_EXTRAS:
         extras.extend(_CATEGORY_PROMPT_EXTRAS[routed])
     if any(word in lowered for word in _CLOTHING_WORDS):
-        extras.append("isolated garment only, product shot, empty background")
-    for needle, hint in _MATERIAL_HINTS:
-        if needle in lowered:
-            extras.append(hint)
-    for needle, hint in _SCENE_HINTS:
-        if needle in lowered:
-            extras.append(hint)
+        already = ", ".join(extras)
+        if "isolated garment only" not in already:
+            extras.append("isolated garment only, product shot, empty background")
+    if "plain" in lowered:
+        extras.append("wide empty landscape, open horizon")
+    if "checkered" in lowered or "checker" in lowered:
+        extras.append("the garment itself has a checker pattern")
     # Keep insertion order while dropping duplicate hint fragments.
     deduped: list[str] = []
     seen: set[str] = set()
