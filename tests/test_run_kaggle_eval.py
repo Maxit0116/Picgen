@@ -199,6 +199,12 @@ def test_parse_args_paligemma_rerank_defaults_off_and_toggles():
     assert enabled.paligemma_rerank is True
     disabled = run_kaggle_eval.parse_args(["--no-paligemma-rerank"])
     assert disabled.paligemma_rerank is False
+    assert default.timeout == 240.0
+    assert enabled.timeout == 600.0
+    both = run_kaggle_eval.parse_args(["--score-both-preprocess"])
+    assert both.score_both_preprocess is True
+    explicit = run_kaggle_eval.parse_args(["--paligemma-rerank", "--timeout", "480"])
+    assert explicit.timeout == 480.0
 
 
 def test_recover_ocr_diagnostics_preprocesses_png_when_scoring_used_preprocess(tmp_path: Path, monkeypatch):
