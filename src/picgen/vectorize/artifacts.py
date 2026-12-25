@@ -1,4 +1,4 @@
-"""Detect signature-like and glyph-like artifacts in vectorized SVGs."""
+"""Detect signature-like and glyph-like artifacts in rasters and SVGs."""
 
 from __future__ import annotations
 
@@ -277,6 +277,11 @@ def _shape_boxes(svg_str: str) -> tuple[list[dict[str, float]], int, int]:
             band = dark and min(bw, bh) <= 16.0 and max(bw, bh) >= 28.0
             letterish = 6.0 <= bh <= height * 0.16 and 3.0 <= bw <= width * 0.22
             small = area <= canvas_area * _MAX_GLYPH_AREA_RATIO
+            # Tall subject stripes and large panels are not glyph rows.
+            if bh > height * 0.18 and not (thin or band):
+                continue
+            if bw > width * 0.28 and not (thin or band):
+                continue
             if not (small or thin or band):
                 continue
             if not (dark or stroked or thin or band):
@@ -436,6 +441,192 @@ def estimate_text_artifact_risk_image(image: ImageLike) -> float:
     if not scores:
         return 0.0
     return _clamp01(0.70 * max(scores) + 0.30 * (sum(scores) / len(scores)))
+
+
+def _letter_boxes(rgb: np.ndarray) -> list[dict[str, float]]:
+    """Collect high-contrast, letter-sized stroke blobs from a raster."""
+    import cv2
+
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    height, width = gray.shape
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
+    boxes: list[dict[str, float]] = []
+    for hat in (
+        cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel),
+        cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel),
+    ):
+        _unused, thresh = cv2.threshold(hat, 18, 255, cv2.THRESH_BINARY)
+        thresh = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, np.ones((2, 2), np.uint8))
+        count, labels, stats, centroids = cv2.connectedComponentsWithStats(thresh, 8)
+        for index in range(1, count):
+            x, y, box_w, box_h, area = (int(v) for v in stats[index])
+            if area < 18 or box_h < 10 or box_h > int(height * 0.16):
+                continue
+            if box_w < 3 or box_w > int(width * 0.18):
+                continue
+            if x <= 0 or y <= 0 or x + box_w >= width - 1 or y + box_h >= height - 1:
+                continue
+            aspect = box_w / max(box_h, 1)
+            fill = area / float(max(1, box_w * box_h))
+            if aspect < 0.12 or aspect > 1.7 or fill < 0.12 or fill > 0.92:
+                continue
+            patch = gray[y : y + box_h, x : x + box_w]
+            if patch.size == 0 or float(patch.std()) < 12.0:
+                continue
+            mask = labels[y : y + box_h, x : x + box_w] == index
+            sat = hsv[y : y + box_h, x : x + box_w, 1]
+            val = hsv[y : y + box_h, x : x + box_w, 2]
+            boxes.append(
+                {
+                    "x": float(x),
+                    "y": float(y),
+                    "w": float(box_w),
+                    "h": float(box_h),
+                    "area": float(area),
+                    "cx": float(centroids[index][0]),
+                    "cy": float(centroids[index][1]),
+                    "fill": float(fill),
+                    "sat": float(sat[mask].mean()) if mask.any() else 255.0,
+                    "val": float(val[mask].mean()) if mask.any() else 0.0,
+                }
+            )
+    return boxes
+
+
+def _cluster_letter_runs(
+    boxes: Sequence[dict[str, float]],
+    *,
+    min_run: int = 3,
+) -> list[list[int]]:
+    unused = set(range(len(boxes)))
+    runs: list[list[int]] = []
+    while unused:
+        seed = unused.pop()
+        cluster = [seed]
+        changed = True
+        while changed:
+            changed = False
+            for index in list(unused):
+                candidate = boxes[index]
+                for member_index in cluster:
+                    member = boxes[member_index]
+                    same_line = abs(member["cy"] - candidate["cy"]) <= max(
+                        7.0, 0.40 * max(member["h"], candidate["h"])
+                    )
+                    similar_h = abs(member["h"] - candidate["h"]) <= max(
+                        8.0, 0.50 * max(member["h"], candidate["h"])
+                    )
+                    gap = max(
+                        candidate["x"] - (member["x"] + member["w"]),
+                        member["x"] - (candidate["x"] + candidate["w"]),
+                    )
+                    close = gap <= max(16.0, 0.85 * max(member["h"], candidate["h"]))
+                    if same_line and similar_h and close:
+                        cluster.append(index)
+                        unused.remove(index)
+                        changed = True
+                        break
+        if len(cluster) >= min_run:
+            runs.append(cluster)
+    return runs
+
+
+def _is_repeated_motif(boxes: Sequence[dict[str, float]], run: Sequence[int]) -> bool:
+    widths = np.asarray([boxes[index]["w"] for index in run], dtype=np.float32)
+    heights = np.asarray([boxes[index]["h"] for index in run], dtype=np.float32)
+    width_cv = float(widths.std() / max(float(widths.mean()), 1.0))
+    height_cv = float(heights.std() / max(float(heights.mean()), 1.0))
+    return len(run) >= 5 and width_cv < 0.08 and height_cv < 0.08
+
+
+def _is_text_run(boxes: Sequence[dict[str, float]], run: Sequence[int]) -> bool:
+    if len(run) < 3 or _is_repeated_motif(boxes, run):
+        return False
+    widths = [boxes[index]["w"] for index in run]
+    wide = sum(1 for width in widths if width >= 8.0)
+    x0 = min(boxes[index]["x"] for index in run)
+    y0 = min(boxes[index]["y"] for index in run)
+    x1 = max(boxes[index]["x"] + boxes[index]["w"] for index in run)
+    y1 = max(boxes[index]["y"] + boxes[index]["h"] for index in run)
+    if (x1 - x0) < 1.5 * (y1 - y0):
+        return False
+    return wide >= 3 and wide >= 0.5 * len(run)
+
+
+def _isolated_text_glyphs(
+    boxes: Sequence[dict[str, float]],
+    claimed: set[int],
+) -> list[int]:
+    isolated: list[int] = []
+    for index, box in enumerate(boxes):
+        if index in claimed:
+            continue
+        if box["h"] < 14.0 or box["h"] > 64.0:
+            continue
+        # Solid blobs such as eyes stay filled; letter strokes leave holes.
+        if not (0.16 <= box["fill"] <= 0.74):
+            continue
+        if box["sat"] > 150.0:
+            continue
+        extreme_tone = box["val"] >= 168.0 or box["val"] <= 96.0
+        if not extreme_tone and box["sat"] > 120.0:
+            continue
+        similar_neighbors = 0
+        for other_index, other in enumerate(boxes):
+            if other_index == index:
+                continue
+            if abs(other["h"] - box["h"]) > 8.0 or abs(other["w"] - box["w"]) > 8.0:
+                continue
+            if math.hypot(other["cx"] - box["cx"], other["cy"] - box["cy"]) <= 48.0:
+                similar_neighbors += 1
+        if similar_neighbors >= 2:
+            continue
+        isolated.append(index)
+    return isolated
+
+
+def detect_text_overlay_mask(image: ImageLike) -> np.ndarray:
+    """Return a uint8 mask of watermark-like or glyph-like overlay regions."""
+    rgb = _as_rgb_array(image)
+    mask = np.zeros(rgb.shape[:2], dtype=np.uint8)
+    if rgb.size == 0:
+        return mask
+    boxes = _letter_boxes(rgb)
+    if not boxes:
+        return mask
+    claimed: set[int] = set()
+    paint: set[int] = set()
+    for run in _cluster_letter_runs(boxes):
+        claimed.update(run)
+        if _is_text_run(boxes, run):
+            paint.update(run)
+    paint.update(_isolated_text_glyphs(boxes, claimed))
+    if not paint:
+        return mask
+    height, width = mask.shape
+    for index in paint:
+        box = boxes[index]
+        pad = 3
+        x0 = max(0, int(box["x"]) - pad)
+        y0 = max(0, int(box["y"]) - pad)
+        x1 = min(width, int(box["x"] + box["w"]) + pad)
+        y1 = min(height, int(box["y"] + box["h"]) + pad)
+        mask[y0:y1, x0:x1] = 255
+    return mask
+
+
+def suppress_text_overlays(image: ImageLike) -> np.ndarray:
+    """Inpaint watermark and glyph overlays so they do not survive vectorization."""
+    import cv2
+
+    rgb = _as_rgb_array(image)
+    mask = detect_text_overlay_mask(rgb)
+    if int(mask.max()) == 0:
+        return rgb
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    dilated = cv2.dilate(mask, kernel, iterations=1)
+    return cv2.inpaint(rgb, dilated, 3, cv2.INPAINT_TELEA)
 
 
 def dark_fragment_risk(polygons: Iterable[object], canvas_size: int) -> float:

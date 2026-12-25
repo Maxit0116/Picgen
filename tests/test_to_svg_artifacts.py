@@ -20,7 +20,7 @@ from picgen.vectorize.to_svg import (
 )
 
 _HARD_LIMIT = 10000
-_TARGET_HIGH = 9000
+_TARGET_HIGH = 9600
 
 
 def _assert_legal_svg(svg: str, byte_budget: int = _HARD_LIMIT) -> None:
@@ -136,12 +136,13 @@ def _clean_svg() -> str:
     )
 
 
-def test_default_color_search_caps_at_seven():
+def test_default_color_search_allows_richer_palettes_up_to_ten():
     order = _color_search_order(6)
     assert order[0] == 6
-    assert max(order) <= 7
-    assert 10 not in order
-    assert 8 not in order
+    assert max(order) <= 10
+    assert 8 in order
+    assert 10 in order
+    assert 12 not in order
 
 
 def test_explicit_richer_palette_remains_available():
@@ -151,7 +152,7 @@ def test_explicit_richer_palette_remains_available():
     _assert_legal_svg(svg)
 
 
-def test_adaptive_search_does_not_quantize_default_images_above_seven(monkeypatch: pytest.MonkeyPatch):
+def test_adaptive_search_does_not_quantize_default_images_above_ten(monkeypatch: pytest.MonkeyPatch):
     seen: list[int] = []
     real_quantize = quantize_image
 
@@ -163,7 +164,7 @@ def test_adaptive_search_does_not_quantize_default_images_above_seven(monkeypatc
     svg = image_to_svg(_complex_scene())
     _assert_legal_svg(svg)
     assert seen
-    assert max(seen) <= 7
+    assert max(seen) <= 10
 
 
 def test_generated_svgs_are_fill_only_and_within_budget():

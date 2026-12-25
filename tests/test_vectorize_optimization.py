@@ -24,7 +24,7 @@ from picgen.vectorize.vtracer_backend import (
 )
 
 _HARD_LIMIT = 10000
-_TARGET_LOW = 7000
+_TARGET_LOW = 7800
 
 
 def _assert_legal_svg(svg: str, byte_budget: int = _HARD_LIMIT) -> None:
