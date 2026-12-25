@@ -32,6 +32,26 @@ _DARK_BLOB_MIN_COMPONENTS = 6
 _DARK_BLOB_MAX_AREA_RATIO = 0.018
 _STAR_MIN_LUMA = 188.0
 _STAR_CONTRAST = 36.0
+_NEAR_DUPLICATE_DISTANCE = 12.0
+_BLEND_SEGMENT_DISTANCE = 12.0
+_BLEND_MAX_FRACTION = 0.05
+_BLEND_MIN_T = 0.18
+_BLEND_MAX_T = 0.82
+_NAMED_SNAP_DISTANCE = 14.0
+_NAMED_SNAP_MARGIN = 8.0
+_NAMED_SNAP_MIN_FRACTION = 0.012
+_HIGHLIGHT_REUSE_DISTANCE = 28.0
+_HIGHLIGHT_MIN_LUMA = 180.0
+_NAMED_SNAP_COLORS: tuple[RGB, ...] = (
+    (195, 176, 145),  # khaki
+    (192, 192, 192),  # silver
+    (245, 245, 220),  # beige
+    (210, 180, 140),  # tan
+    (0, 127, 255),  # azure
+    (128, 128, 128),  # grey
+    (169, 169, 169),  # darkgray
+    (211, 211, 211),  # lightgray
+)
 
 
 def _as_uint8_rgb(image: ImageLike) -> np.ndarray:
@@ -95,6 +115,29 @@ def _seed_opencv(seed: int) -> None:
 def _luminance(color: RGB) -> float:
     r, g, b = (int(color[0]), int(color[1]), int(color[2]))
     return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def _color_distance(left: RGB, right: RGB) -> float:
+    delta = np.asarray(left, dtype=np.float32) - np.asarray(right, dtype=np.float32)
+    return float(np.sqrt(np.dot(delta, delta)))
+
+
+def _segment_distance(color: RGB, start: RGB, end: RGB) -> tuple[float, float]:
+    """Distance and interpolation weight from ``color`` to an RGB segment."""
+    point = np.asarray(color, dtype=np.float32)
+    left = np.asarray(start, dtype=np.float32)
+    right = np.asarray(end, dtype=np.float32)
+    span = right - left
+    denom = float(np.dot(span, span))
+    if denom <= 1e-6:
+        return float(np.linalg.norm(point - left)), 0.0
+    t = float(np.clip(np.dot(point - left, span) / denom, 0.0, 1.0))
+    projected = left + t * span
+    return float(np.linalg.norm(point - projected)), t
+
+
+def _near_named_color(color: RGB, *, max_distance: float = _NAMED_SNAP_DISTANCE) -> bool:
+    return any(_color_distance(color, named) <= max_distance for named in _NAMED_SNAP_COLORS)
 
 
 def _restore_bright_specks(original: np.ndarray, smoothed: np.ndarray) -> np.ndarray:
@@ -480,15 +523,233 @@ def _cleanup_quantized(
     return _sort_palette(cleaned, compacted)
 
 
+def _merge_palette_index(
+    labels: np.ndarray,
+    palette: list[RGB],
+    source: int,
+    target: int,
+) -> tuple[np.ndarray, list[RGB]]:
+    merged = labels.copy()
+    merged[merged == source] = target
+    compacted_labels, compacted_palette = _compact_palette(merged, palette)
+    return _sort_palette(compacted_labels, compacted_palette)
+
+
+def _merge_near_duplicate_colors(
+    labels: np.ndarray,
+    palette: list[RGB],
+    *,
+    max_distance: float = _NEAR_DUPLICATE_DISTANCE,
+) -> tuple[np.ndarray, list[RGB]]:
+    """Fold k-means shades that JPEG and median filters cannot keep apart.
+
+    Khaki and tan sit farther apart than ``max_distance``, so named neutrals
+    stay distinct while split silver or beige clusters collapse to one fill.
+    """
+    if len(palette) <= 1:
+        return labels, palette
+
+    merged_labels = labels.copy()
+    merged_palette = list(palette)
+    for _ in range(16):
+        if len(merged_palette) <= 1:
+            break
+        counts = np.bincount(merged_labels.ravel(), minlength=len(merged_palette))
+        best: tuple[float, int, int] | None = None
+        for left in range(len(merged_palette)):
+            for right in range(left + 1, len(merged_palette)):
+                distance = _color_distance(merged_palette[left], merged_palette[right])
+                if distance <= max_distance and (best is None or distance < best[0]):
+                    best = (distance, left, right)
+        if best is None:
+            break
+        _distance, left, right = best
+        source, target = (left, right) if int(counts[left]) < int(counts[right]) else (right, left)
+        merged_labels, merged_palette = _merge_palette_index(
+            merged_labels,
+            merged_palette,
+            source,
+            target,
+        )
+    return merged_labels, merged_palette
+
+
+def _merge_blend_colors(
+    labels: np.ndarray,
+    palette: list[RGB],
+) -> tuple[np.ndarray, list[RGB]]:
+    """Absorb anti-alias halo clusters that sit between two larger fills."""
+    if len(palette) <= 2 or labels.size == 0:
+        return labels, palette
+
+    merged_labels = labels.copy()
+    merged_palette = list(palette)
+    canvas = float(labels.size)
+    for _ in range(12):
+        if len(merged_palette) <= 2:
+            break
+        counts = np.bincount(merged_labels.ravel(), minlength=len(merged_palette)).astype(np.int64)
+        chosen: tuple[int, int] | None = None
+        order = sorted(range(len(merged_palette)), key=lambda index: (int(counts[index]), index))
+        for index in order:
+            pixels = int(counts[index])
+            if pixels <= 0 or pixels > canvas * _BLEND_MAX_FRACTION:
+                continue
+            if _near_named_color(merged_palette[index]):
+                continue
+            best_target = -1
+            best_distance = 1e9
+            for left in range(len(merged_palette)):
+                if left == index or int(counts[left]) <= pixels:
+                    continue
+                for right in range(left + 1, len(merged_palette)):
+                    if right == index or int(counts[right]) <= pixels:
+                        continue
+                    distance, weight = _segment_distance(
+                        merged_palette[index],
+                        merged_palette[left],
+                        merged_palette[right],
+                    )
+                    if distance > _BLEND_SEGMENT_DISTANCE:
+                        continue
+                    if weight < _BLEND_MIN_T or weight > _BLEND_MAX_T:
+                        continue
+                    nearer = left if _color_distance(merged_palette[index], merged_palette[left]) <= _color_distance(
+                        merged_palette[index],
+                        merged_palette[right],
+                    ) else right
+                    nearer_distance = _color_distance(merged_palette[index], merged_palette[nearer])
+                    if nearer_distance < best_distance:
+                        best_distance = nearer_distance
+                        best_target = nearer
+            if best_target >= 0:
+                chosen = (index, best_target)
+                break
+        if chosen is None:
+            break
+        source, target = chosen
+        merged_labels, merged_palette = _merge_palette_index(
+            merged_labels,
+            merged_palette,
+            source,
+            target,
+        )
+    return merged_labels, merged_palette
+
+
+def _snap_named_colors(
+    labels: np.ndarray,
+    palette: list[RGB],
+) -> tuple[np.ndarray, list[RGB]]:
+    """Pull large near-named clusters onto canonical khaki, silver, and azure."""
+    if not palette or labels.size == 0:
+        return labels, palette
+
+    counts = np.bincount(labels.ravel(), minlength=len(palette)).astype(np.int64)
+    floor = max(1, int(round(float(labels.size) * _NAMED_SNAP_MIN_FRACTION)))
+    snapped = list(palette)
+    claimed: dict[RGB, int] = {}
+    for index, color in enumerate(palette):
+        if int(counts[index]) < floor:
+            continue
+        ranked = sorted(
+            ((_color_distance(color, named), named) for named in _NAMED_SNAP_COLORS),
+            key=lambda item: item[0],
+        )
+        best_distance, best_named = ranked[0]
+        second_distance = ranked[1][0] if len(ranked) > 1 else 1e9
+        if best_distance > _NAMED_SNAP_DISTANCE:
+            continue
+        if second_distance - best_distance < _NAMED_SNAP_MARGIN and best_distance > 1.5:
+            continue
+        owner = claimed.get(best_named)
+        if owner is not None and int(counts[owner]) >= int(counts[index]):
+            continue
+        claimed[best_named] = index
+        snapped[index] = best_named
+
+    snapped_labels, snapped_palette = _merge_duplicate_colors(labels, snapped)
+    return _sort_palette(snapped_labels, snapped_palette)
+
+
+def _limit_palette_size(
+    labels: np.ndarray,
+    palette: list[RGB],
+    limit: int,
+) -> tuple[np.ndarray, list[RGB]]:
+    """Keep the palette compact, preserving one bright highlight if needed."""
+    if limit < 1 or len(palette) <= limit:
+        return labels, palette
+
+    merged_labels = labels.copy()
+    merged_palette = list(palette)
+    while len(merged_palette) > limit:
+        counts = np.bincount(merged_labels.ravel(), minlength=len(merged_palette)).astype(np.int64)
+        highlight_indices = [
+            index
+            for index, color in enumerate(merged_palette)
+            if _luminance(color) >= _HIGHLIGHT_MIN_LUMA
+        ]
+        candidates = list(range(len(merged_palette)))
+        if len(highlight_indices) == 1 and len(merged_palette) > 2:
+            candidates = [index for index in candidates if index != highlight_indices[0]]
+        source = min(candidates, key=lambda index: (int(counts[index]), index))
+        best_target = -1
+        best_distance = 1e9
+        for other in range(len(merged_palette)):
+            if other == source:
+                continue
+            distance = _color_distance(merged_palette[source], merged_palette[other])
+            if distance < best_distance:
+                best_distance = distance
+                best_target = other
+        if best_target < 0:
+            break
+        merged_labels, merged_palette = _merge_palette_index(
+            merged_labels,
+            merged_palette,
+            source,
+            best_target,
+        )
+    return merged_labels, merged_palette
+
+
+def _stabilize_palette(
+    labels: np.ndarray,
+    palette: list[RGB],
+    *,
+    n_colors: int,
+) -> tuple[np.ndarray, list[RGB]]:
+    """Keep a Round 0-like compact palette of bold, contiguous named fills."""
+    if not palette:
+        return labels, palette
+    stable_labels, stable_palette = _merge_duplicate_colors(labels, palette)
+    stable_labels, stable_palette = _merge_near_duplicate_colors(stable_labels, stable_palette)
+    stable_labels, stable_palette = _merge_blend_colors(stable_labels, stable_palette)
+    stable_labels = _median_labels(stable_labels)
+    stable_labels, stable_palette = _compact_palette(stable_labels, stable_palette)
+    stable_labels, stable_palette = _snap_named_colors(stable_labels, stable_palette)
+    counts = np.bincount(stable_labels.ravel(), minlength=len(stable_palette))
+    rare_highlight = any(
+        _luminance(color) >= _HIGHLIGHT_MIN_LUMA and int(counts[index]) < stable_labels.size * 0.02
+        for index, color in enumerate(stable_palette)
+        if index < counts.size
+    )
+    limit = max(1, int(n_colors) + (1 if rare_highlight else 0))
+    stable_labels, stable_palette = _limit_palette_size(stable_labels, stable_palette, limit)
+    stable_labels, stable_palette = _compact_palette(stable_labels, stable_palette)
+    return _sort_palette(stable_labels, stable_palette)
+
+
 def _stamp_bright_specks(
     original: np.ndarray,
     labels: np.ndarray,
     palette: list[RGB],
 ) -> tuple[np.ndarray, list[RGB]]:
-    """Keep compact star-like highlights that cleanup would otherwise erase."""
+    """Keep compact star-like highlights without spawning a unique fill per speck."""
     import cv2
 
-    if original.size == 0 or labels.size == 0:
+    if original.size == 0 or labels.size == 0 or not palette:
         return labels, palette
     gray = cv2.cvtColor(original, cv2.COLOR_RGB2GRAY)
     local = cv2.medianBlur(gray, 9)
@@ -500,8 +761,8 @@ def _stamp_bright_specks(
     count, components, stats, _centroids = cv2.connectedComponentsWithStats(mask, 8)
     output = labels.copy()
     stamped_palette = list(palette)
-    color_index: dict[RGB, int] = {color: index for index, color in enumerate(stamped_palette)}
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    shared_highlight: RGB | None = None
     kept = 0
     for index in range(1, count):
         area = int(stats[index, cv2.CC_STAT_AREA])
@@ -513,15 +774,29 @@ def _stamp_bright_specks(
         if float(local[component].mean()) > 150.0:
             continue
         color = tuple(int(v) for v in np.median(original[component], axis=0))
-        if color not in color_index:
-            color_index[color] = len(stamped_palette)
-            stamped_palette.append(color)  # type: ignore[arg-type]
+        nearest_index = min(
+            range(len(stamped_palette)),
+            key=lambda item: _color_distance(color, stamped_palette[item]),
+        )
+        nearest = stamped_palette[nearest_index]
+        if (
+            _luminance(nearest) >= _HIGHLIGHT_MIN_LUMA
+            or _color_distance(color, nearest) <= _HIGHLIGHT_REUSE_DISTANCE
+        ):
+            stamp_index = nearest_index
+        else:
+            if shared_highlight is None:
+                shared_highlight = color  # type: ignore[assignment]
+                if shared_highlight not in stamped_palette:
+                    stamped_palette.append(shared_highlight)
+            stamp_index = stamped_palette.index(shared_highlight)
         dilated = cv2.dilate(component.astype(np.uint8), kernel, iterations=1).astype(bool)
-        output[dilated] = color_index[color]
+        output[dilated] = stamp_index
         kept += 1
         if kept >= 36:
             break
-    return _sort_palette(output, stamped_palette)
+    compacted_labels, compacted_palette = _compact_palette(output, stamped_palette)
+    return _sort_palette(compacted_labels, compacted_palette)
 
 
 def _kmeans_quantize(
@@ -579,11 +854,11 @@ def quantize_image(
     repeated calls on the same image yield identical labels and colors.
 
     The default path keeps Round 0 fidelity: no bilateral smoothing and no
-    rare-color / dark-blob cleanup. Close-color merging stays off unless
-    ``cleanup=True``, and even then palettes of six or fewer colors keep
-    distinct named hues such as khaki, beige, tan, grey, and azure.
-    Pass ``smooth=True`` and/or ``cleanup=True`` to opt into the heavier
-    Round 2–3 filters.
+    rare-color / dark-blob cleanup. After k-means, near-duplicate shades and
+    anti-alias blends are folded together so khaki, silver, beige, tan, grey,
+    and azure stay bold contiguous fills. Palettes of six or fewer colors keep
+    those named hues distinct even when ``cleanup=True``. Pass ``smooth=True``
+    and/or ``cleanup=True`` to opt into the heavier Round 2–3 filters.
     """
     if n_colors < 1:
         raise ValueError("n_colors must be at least 1")
@@ -597,13 +872,22 @@ def quantize_image(
         labels, palette = _palette_from_unique(rgb)
         if cleanup:
             labels, palette = _cleanup_quantized(labels, palette)
-        return _stamp_bright_specks(resized, labels, palette)
+        labels, palette = _stabilize_palette(labels, palette, n_colors=n_colors)
+        labels, palette = _stamp_bright_specks(resized, labels, palette)
+        labels, palette = _limit_palette_size(labels, palette, max(1, int(n_colors) + 1))
+        return _sort_palette(labels, palette)
 
     cluster_count = min(n_colors, int(unique.shape[0]))
     if cluster_count == 1:
         mean = _as_rgb_tuple(np.rint(rgb.reshape(-1, 3).mean(axis=0)).astype(np.int32))
         labels = np.zeros(rgb.shape[:2], dtype=np.int32)
-        return _stamp_bright_specks(resized, labels, [mean])
+        labels, palette = _stabilize_palette(labels, [mean], n_colors=n_colors)
+        labels, palette = _stamp_bright_specks(resized, labels, palette)
+        labels, palette = _limit_palette_size(labels, palette, max(1, int(n_colors) + 1))
+        return _sort_palette(labels, palette)
 
     labels, palette = _kmeans_quantize(rgb, cluster_count, seed=seed, cleanup=cleanup)
-    return _stamp_bright_specks(resized, labels, palette)
+    labels, palette = _stabilize_palette(labels, palette, n_colors=n_colors)
+    labels, palette = _stamp_bright_specks(resized, labels, palette)
+    labels, palette = _limit_palette_size(labels, palette, max(1, int(n_colors) + 1))
+    return _sort_palette(labels, palette)

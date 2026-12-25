@@ -29,6 +29,7 @@ _EPSILON_MID = 0.011
 _EPSILON_COARSE = 0.028
 _MAX_SEARCH_COLORS = 10
 _MODEST_REFINE_COLORS = 8
+_MICRO_FRAGMENT_AREA = 56.0
 _PRIMARY_COLOR_DISTANCE = 12.0
 _PRIMARY_FILL_DISTANCE = 18.0
 _PRIMARY_COLOR_FRACTION = 0.02
@@ -398,6 +399,31 @@ def _is_structural_polygon(polygon: Polygon, canvas_size: int) -> bool:
     return compact and polygon.area >= canvas_area * 0.0032 and min(width, height) >= 14
 
 
+def _is_compact_highlight_polygon(polygon: Polygon) -> bool:
+    if _luminance_rgb(polygon.color) < 180.0 or polygon.area < 8.0:
+        return False
+    x0, y0, x1, y1 = _polygon_bbox(polygon)
+    width = max(1, x1 - x0 + 1)
+    height = max(1, y1 - y0 + 1)
+    if width < 3 or height < 3:
+        return False
+    return (polygon.area / float(width * height)) >= 0.45
+
+
+def _luminance_rgb(color: RGB) -> float:
+    r, g, b = (int(color[0]), int(color[1]), int(color[2]))
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def _keep_polygon_for_svg(polygon: Polygon, canvas_size: int) -> bool:
+    """Drop micro-fragments that median/JPEG preprocessing would smear away."""
+    if _is_compact_highlight_polygon(polygon):
+        return True
+    if polygon.area >= _MICRO_FRAGMENT_AREA:
+        return True
+    return _is_structural_polygon(polygon, canvas_size)
+
+
 def _labels_to_rgb(labels: np.ndarray, palette: Sequence[RGB]) -> np.ndarray:
     lut = np.zeros((max(1, len(palette)), 3), dtype=np.uint8)
     for index, color in enumerate(palette):
@@ -507,6 +533,8 @@ def polygons_to_svg(
             continue
         if drop_dark_squiggles and is_dark_squiggle_polygon(polygon, canvas_size):
             continue
+        if not _keep_polygon_for_svg(polygon, canvas_size):
+            continue
         path_d = _polygon_path_data(polygon)
         if not path_d:
             continue
@@ -562,6 +590,8 @@ def select_polygons_for_svg(
         if _is_full_canvas_background(polygon, bg, canvas_size):
             continue
         if drop_dark_squiggles and is_dark_squiggle_polygon(polygon, canvas_size):
+            continue
+        if not _keep_polygon_for_svg(polygon, canvas_size):
             continue
         path_d = _polygon_path_data(polygon)
         if not path_d:
@@ -894,8 +924,8 @@ def image_to_svg(
 
     Callers may pin ``n_colors`` or ``epsilon_ratio`` for deterministic
     perturbation variants such as ``n_colors=8`` or ``epsilon_ratio=0.011``.
-    Under-budget refinement keeps the primary palette: geometry may tighten,
-    and a modest 8-color pass is accepted only when named colors stay intact.
+    Under-budget refinement keeps the primary palette and only tightens
+    geometry, so named fills such as khaki and silver stay compact.
     """
     budget, low, _target = _budget_window(max_bytes, target_bytes)
     source: ImageLike = suppress_text_overlays(image) if suppress_overlays else image
@@ -920,7 +950,6 @@ def image_to_svg(
             epsilon_ratio=_EPSILON_COARSE,
         )
     elif (not pinned_epsilon) and size < low:
-        refine_epsilon = first_epsilon
         refined = _render_svg(
             labels,
             palette,
@@ -930,43 +959,6 @@ def image_to_svg(
         )
         if _svg_is_legal(refined, budget) and _svg_size(refined) > size:
             svg = refined
-            size = _svg_size(svg)
-            refine_epsilon = _EPSILON_FINE
-
-        base_colors = max(1, int(n_colors))
-        if size < low and base_colors < _MODEST_REFINE_COLORS:
-            primary = _primary_palette_colors(labels, palette)
-            reference = _as_canvas_rgb(source, canvas_size)
-            _unused_svg, base_fidelity = _render_with_fidelity(
-                labels,
-                palette,
-                budget=budget,
-                canvas_size=canvas_size,
-                epsilon_ratio=refine_epsilon,
-                reference=reference,
-            )
-            rich_labels, rich_palette = quantize_image(
-                source,
-                n_colors=_MODEST_REFINE_COLORS,
-                working_size=canvas_size,
-            )
-            if _palette_preserves_primary(primary, rich_palette):
-                rich_svg, rich_fidelity = _render_with_fidelity(
-                    rich_labels,
-                    rich_palette,
-                    budget=budget,
-                    canvas_size=canvas_size,
-                    epsilon_ratio=_EPSILON_FINE,
-                    reference=reference,
-                )
-                if (
-                    _svg_is_legal(rich_svg, budget)
-                    and _svg_size(rich_svg) > size
-                    and rich_fidelity + 1e-6 >= base_fidelity
-                    and _svg_keeps_primary_fills(rich_svg, primary)
-                ):
-                    svg = rich_svg
-                    labels, palette = rich_labels, rich_palette
 
     if _svg_is_legal(svg, budget):
         return svg
