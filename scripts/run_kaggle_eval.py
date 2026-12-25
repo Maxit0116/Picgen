@@ -16,7 +16,9 @@ from __future__ import annotations
 import argparse
 import csv
 import gc
+import inspect
 import json
+import logging
 import os
 import sys
 import time
@@ -108,9 +110,18 @@ REAL_SCORE_SOURCES = {
     "ocr": "paligemma",
     "aesthetic": "clip",
 }
+LOGGER = logging.getLogger("picgen.run_kaggle_eval")
+OCR_HIT_PENALTY_FLOOR = 0.99
+OCR_HIT_CHAR_LIMIT = 4
+PALIGEMMA_OCR_SOURCES = (None, "paligemma")
 
 KAGGLE_INPUT = Path("/kaggle/input")
 KAGGLE_WORKING = Path("/kaggle/working")
+
+
+def configure_eval_logging() -> None:
+    """Send pipeline reranker INFO/WARNING records to Kaggle kernel logs."""
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -590,6 +601,315 @@ def _item_fell_back(svg: str, raised: bool, model: Model | None = None) -> bool:
     return False
 
 
+def jsonable(value: Any) -> Any:
+    try:
+        json.dumps(value)
+        return value
+    except TypeError:
+        if isinstance(value, dict):
+            return {str(key): jsonable(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [jsonable(item) for item in value]
+        return str(value)
+
+
+def callable_supports_kwarg(func: Any, name: str) -> bool:
+    """True when *func* accepts *name* as an explicit parameter or **kwargs."""
+    try:
+        signature = inspect.signature(func)
+    except (TypeError, ValueError):
+        return False
+    parameter = signature.parameters.get(name)
+    if parameter is not None and parameter.kind in {
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+        inspect.Parameter.POSITIONAL_ONLY,
+    }:
+        return True
+    return any(param.kind == inspect.Parameter.VAR_KEYWORD for param in signature.parameters.values())
+
+
+def generator_supports_require_paligemma_rerank(model_cls: type | None = None) -> bool:
+    """Stay compatible before and after the parallel pipeline PR lands."""
+    cls = Model if model_cls is None else model_cls
+    if hasattr(cls, "require_paligemma_rerank"):
+        return True
+    init = getattr(cls, "__init__", None)
+    if callable(init) and callable_supports_kwarg(init, "require_paligemma_rerank"):
+        return True
+    return callable_supports_kwarg(cls, "require_paligemma_rerank")
+
+
+def read_generator_rerank_stats(generator: Any) -> Any:
+    """Read last_rerank_stats from the generator or its wrapped backend."""
+    if generator is None:
+        return None
+    stats = getattr(generator, "last_rerank_stats", None)
+    if stats is not None:
+        return stats
+    backend = getattr(generator, "_backend", None)
+    seen: set[int] = set()
+    while backend is not None and id(backend) not in seen:
+        seen.add(id(backend))
+        stats = getattr(backend, "last_rerank_stats", None)
+        if stats is not None:
+            return stats
+        backend = getattr(backend, "_inner", None)
+    return None
+
+
+def iter_rerank_records(stats: Any) -> list[dict[str, Any]]:
+    if stats is None:
+        return []
+    if isinstance(stats, dict):
+        records = [stats]
+        for key in ("candidates", "items", "stats", "records"):
+            nested = stats.get(key)
+            if isinstance(nested, list):
+                records.extend(item for item in nested if isinstance(item, dict))
+        return records
+    if isinstance(stats, list):
+        return [item for item in stats if isinstance(item, dict)]
+    return []
+
+
+def _collect_ocr_sources(records: list[dict[str, Any]], stats: Any) -> list[str]:
+    sources: list[str] = []
+    if isinstance(stats, dict):
+        raw_sources = stats.get("ocr_sources")
+        if isinstance(raw_sources, (list, tuple, set)):
+            sources.extend(str(item) for item in raw_sources if item)
+        elif stats.get("ocr_source"):
+            sources.append(str(stats.get("ocr_source")))
+    for record in records:
+        source = record.get("ocr_source")
+        if source:
+            sources.append(str(source))
+        nested = record.get("ocr_sources")
+        if isinstance(nested, (list, tuple, set)):
+            sources.extend(str(item) for item in nested if item)
+    unique: list[str] = []
+    seen: set[str] = set()
+    for source in sources:
+        if source in seen:
+            continue
+        seen.add(source)
+        unique.append(source)
+    return unique
+
+
+def normalize_rerank_stats(stats: Any) -> dict[str, Any]:
+    """Flatten list-or-dict last_rerank_stats into the Round 6 probe fields."""
+    records = iter_rerank_records(stats)
+    paligemma_loaded: bool | None = None
+    clip_loaded: bool | None = None
+    perturbed_count = 0
+    if isinstance(stats, dict):
+        if "paligemma_loaded" in stats:
+            paligemma_loaded = bool(stats.get("paligemma_loaded")) if stats.get("paligemma_loaded") is not None else None
+            if stats.get("paligemma_loaded") is False:
+                paligemma_loaded = False
+            elif stats.get("paligemma_loaded") is True:
+                paligemma_loaded = True
+        if "clip_loaded" in stats:
+            if stats.get("clip_loaded") is False:
+                clip_loaded = False
+            elif stats.get("clip_loaded") is True:
+                clip_loaded = True
+        if isinstance(stats.get("perturbed_count"), int):
+            perturbed_count = int(stats["perturbed_count"])
+    for record in records:
+        if record.get("paligemma_loaded") is False:
+            paligemma_loaded = False
+        elif record.get("paligemma_loaded") is True and paligemma_loaded is not False:
+            paligemma_loaded = True
+        if record.get("clip_loaded") is False:
+            clip_loaded = False
+        elif record.get("clip_loaded") is True and clip_loaded is not False:
+            clip_loaded = True
+        if record.get("perturbed"):
+            perturbed_count += 1
+    ocr_sources = _collect_ocr_sources(records, stats)
+    ocr_source = None
+    if isinstance(stats, dict) and "ocr_source" in stats:
+        ocr_source = stats.get("ocr_source")
+    if ocr_sources:
+        non_paligemma = [source for source in ocr_sources if source != "paligemma"]
+        ocr_source = non_paligemma[0] if non_paligemma else "paligemma"
+    return {
+        "paligemma_loaded": paligemma_loaded,
+        "clip_loaded": clip_loaded,
+        "ocr_source": ocr_source,
+        "ocr_sources": ocr_sources,
+        "perturbed_count": perturbed_count,
+        "raw": jsonable(stats),
+    }
+
+
+def paligemma_rerank_failure_reason(stats: Any) -> str | None:
+    """Return a fail-fast reason when live PaliGemma rerank did not actually run."""
+    if stats is None:
+        return None
+    normalized = normalize_rerank_stats(stats)
+    paligemma_loaded = normalized.get("paligemma_loaded")
+    ocr_source = normalized.get("ocr_source")
+    if paligemma_loaded is False:
+        return (
+            "PaliGemma rerank is not active: paligemma_loaded=False "
+            f"ocr_source={ocr_source!r}. Aborting instead of continuing with a fallback scorer."
+        )
+    if ocr_source not in PALIGEMMA_OCR_SOURCES:
+        return (
+            "PaliGemma rerank is not active: "
+            f"paligemma_loaded={paligemma_loaded!r} ocr_source={ocr_source!r}. "
+            "Aborting instead of continuing with a heuristic OCR fallback."
+        )
+    for source in normalized.get("ocr_sources") or []:
+        if source not in PALIGEMMA_OCR_SOURCES:
+            return (
+                "PaliGemma rerank is not active: "
+                f"ocr_sources={normalized.get('ocr_sources')!r}. "
+                "Aborting instead of continuing with a heuristic OCR fallback."
+            )
+    return None
+
+
+def assert_real_paligemma_rerank(stats: Any) -> dict[str, Any]:
+    reason = paligemma_rerank_failure_reason(stats)
+    if reason:
+        raise RuntimeError(reason)
+    return normalize_rerank_stats(stats)
+
+
+def should_require_real_paligemma_rerank(args: argparse.Namespace) -> bool:
+    return bool(getattr(args, "paligemma_rerank", False)) and bool(
+        getattr(args, "require_real_scores", False)
+    )
+
+
+def aggregate_rerank_stats(items: list[dict[str, Any]]) -> dict[str, Any]:
+    paligemma_loaded_count = 0
+    clip_loaded_count = 0
+    perturbed_count = 0
+    ocr_sources: list[str] = []
+    seen_sources: set[str] = set()
+    per_prompt: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        normalized = item.get("rerank")
+        if not isinstance(normalized, dict):
+            normalized = normalize_rerank_stats(item.get("last_rerank_stats"))
+        if normalized.get("paligemma_loaded") is True:
+            paligemma_loaded_count += 1
+        if normalized.get("clip_loaded") is True:
+            clip_loaded_count += 1
+        perturbed_count += int(normalized.get("perturbed_count") or 0)
+        for source in normalized.get("ocr_sources") or []:
+            if source and source not in seen_sources:
+                seen_sources.add(str(source))
+                ocr_sources.append(str(source))
+        per_prompt.append(
+            {
+                "id": item.get("id"),
+                "paligemma_loaded": normalized.get("paligemma_loaded"),
+                "clip_loaded": normalized.get("clip_loaded"),
+                "ocr_source": normalized.get("ocr_source"),
+                "ocr_sources": list(normalized.get("ocr_sources") or []),
+                "perturbed_count": int(normalized.get("perturbed_count") or 0),
+            }
+        )
+    return {
+        "paligemma_rerank_loaded_count": paligemma_loaded_count,
+        "clip_rerank_loaded_count": clip_loaded_count,
+        "ocr_sources": ocr_sources,
+        "perturbed_count": perturbed_count,
+        "prompts": per_prompt,
+    }
+
+
+def is_ocr_hit(item: dict[str, Any]) -> bool:
+    penalty = item.get("ocr_penalty", item.get("ocr_pen"))
+    chars = item.get("ocr_chars")
+    penalty_hit = isinstance(penalty, (int, float)) and float(penalty) < OCR_HIT_PENALTY_FLOOR
+    chars_hit = isinstance(chars, (int, float)) and int(chars) > OCR_HIT_CHAR_LIMIT
+    return bool(penalty_hit or chars_hit)
+
+
+def count_ocr_hits(details: list[dict[str, Any]] | None) -> tuple[int, int]:
+    items = [item for item in (details or []) if isinstance(item, dict)]
+    hits = sum(1 for item in items if is_ocr_hit(item))
+    return hits, len(items)
+
+
+def format_ocr_hits(details: list[dict[str, Any]] | None) -> str:
+    hits, total = count_ocr_hits(details)
+    return f"{hits}/{total}"
+
+
+def load_details_json(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if isinstance(payload, list):
+        return [item for item in payload if isinstance(item, dict)]
+    if isinstance(payload, dict):
+        items = payload.get("items") or payload.get("details") or []
+        if isinstance(items, list):
+            return [item for item in items if isinstance(item, dict)]
+    return []
+
+
+def merge_generation_rerank_into_details(
+    details: list[dict[str, Any]],
+    generation: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    generated = {
+        str(item.get("id")): item
+        for item in ((generation or {}).get("items") or [])
+        if isinstance(item, dict) and item.get("id") is not None
+    }
+    merged: list[dict[str, Any]] = []
+    for item in details:
+        payload = dict(item)
+        source = generated.get(str(item.get("id") or ""))
+        if source:
+            if source.get("last_rerank_stats") is not None:
+                payload["last_rerank_stats"] = source.get("last_rerank_stats")
+            if source.get("rerank") is not None:
+                payload["rerank"] = source.get("rerank")
+        elif payload.get("last_rerank_stats") is not None and payload.get("rerank") is None:
+            payload["rerank"] = normalize_rerank_stats(payload.get("last_rerank_stats"))
+        merged.append(payload)
+    return merged
+
+
+def persist_rerank_summary(directory: Path, aggregate: dict[str, Any]) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    summary_path = directory / "summary.json"
+    payload: dict[str, Any] = {}
+    if summary_path.is_file():
+        try:
+            loaded = json.loads(summary_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                payload = loaded
+        except (OSError, json.JSONDecodeError):
+            payload = {}
+    payload.update(
+        {
+            "paligemma_rerank_loaded_count": aggregate.get("paligemma_rerank_loaded_count", 0),
+            "clip_rerank_loaded_count": aggregate.get("clip_rerank_loaded_count", 0),
+            "ocr_sources": list(aggregate.get("ocr_sources") or []),
+            "perturbed_count": aggregate.get("perturbed_count", 0),
+            "rerank": aggregate,
+        }
+    )
+    summary_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
 def generate_default_svg(rows: list[dict[str, str]], output_dir: Path) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     items: list[dict[str, Any]] = []
@@ -636,6 +956,8 @@ def generate_system_svg(
         "metric_opt_raster_enhance": bool(getattr(args, "metric_opt_raster_enhance", False)),
         "paligemma_rerank": bool(getattr(args, "paligemma_rerank", False)),
     }
+    if should_require_real_paligemma_rerank(args) and generator_supports_require_paligemma_rerank():
+        model_kwargs["require_paligemma_rerank"] = True
     if getattr(args, "aesthetic_weight", None) is not None:
         model_kwargs["aesthetic_weight"] = args.aesthetic_weight
     if getattr(args, "alignment_weight", None) is not None:
@@ -667,6 +989,8 @@ def generate_system_svg(
 
         items: list[dict[str, Any]] = []
         started = time.perf_counter()
+        probe_real_rerank = should_require_real_paligemma_rerank(args)
+        probed_first_prompt = False
         for row in rows:
             item_started = time.perf_counter()
             item_questions = questions_by_id.get(row["id"]) or questions_by_id.get("") or None
@@ -677,6 +1001,20 @@ def generate_system_svg(
                 raised = True
                 svg = DEFAULT_SVG
             elapsed = time.perf_counter() - item_started
+            raw_stats = read_generator_rerank_stats(model)
+            normalized = normalize_rerank_stats(raw_stats)
+            LOGGER.info(
+                "rerank id=%s paligemma_loaded=%s clip_loaded=%s ocr_source=%s ocr_sources=%s perturbed_count=%s",
+                row["id"],
+                normalized.get("paligemma_loaded"),
+                normalized.get("clip_loaded"),
+                normalized.get("ocr_source"),
+                normalized.get("ocr_sources"),
+                normalized.get("perturbed_count"),
+            )
+            if probe_real_rerank and not probed_first_prompt:
+                probed_first_prompt = True
+                assert_real_paligemma_rerank(raw_stats)
             svg_path = output_dir / f"{row['id']}.svg"
             png_path = output_dir / f"{row['id']}.png"
             svg_path.write_text(svg, encoding="utf-8")
@@ -693,11 +1031,24 @@ def generate_system_svg(
                     "bytes": len(svg.encode("utf-8")),
                     "elapsed_seconds": round(elapsed, 6),
                     "fallback": _item_fell_back(svg, raised, model),
+                    "last_rerank_stats": jsonable(raw_stats),
+                    "rerank": {key: value for key, value in normalized.items() if key != "raw"},
                 }
             )
         summary = _generation_summary(system, items, time.perf_counter() - started)
         summary["resolved_backend"] = model.backend_name
+        rerank_aggregate = aggregate_rerank_stats(items)
+        summary.update(
+            {
+                "paligemma_rerank_loaded_count": rerank_aggregate["paligemma_rerank_loaded_count"],
+                "clip_rerank_loaded_count": rerank_aggregate["clip_rerank_loaded_count"],
+                "ocr_sources": rerank_aggregate["ocr_sources"],
+                "perturbed_count": rerank_aggregate["perturbed_count"],
+                "rerank": rerank_aggregate,
+            }
+        )
         (output_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        persist_item_diagnostics(output_dir, items)
         return summary
     finally:
         release_generation_memory(model)
@@ -921,6 +1272,16 @@ def render_markdown(report: dict[str, Any]) -> str:
                         "",
                     ]
                 )
+            details_for_hits = payload.get("items") or []
+            ocr_hits = payload.get("ocr_hits") or format_ocr_hits(details_for_hits)
+            lines.extend(
+                [
+                    f"#### {system_name} OCR hits",
+                    "",
+                    f"- ocr_hits: `{ocr_hits}`",
+                    "",
+                ]
+            )
             bottom = payload.get("bottom5") or payload.get("worst5") or []
             if bottom:
                 worst_headers = (
@@ -1230,6 +1591,7 @@ def generation_fallback_count(generation: dict[str, Any], system: str) -> int:
 
 
 def run_eval(args: argparse.Namespace) -> dict[str, Any]:
+    configure_eval_logging()
     enable_offline_mode()
     os.environ.setdefault("PICGEN_OFFLINE", "1")
     apply_smoke_defaults(args)
@@ -1355,6 +1717,8 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
                         questions_by_id=questions_by_id,
                     )
                     results_dir = output_dir / dataset["name"] / system
+            except RuntimeError:
+                raise
             except Exception as exc:  # noqa: BLE001 - keep remaining backends running
                 print(f"Generation failed for {system}: {exc}")
                 generation = _generation_summary(system, [], 0.0)
@@ -1402,6 +1766,11 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
                     "worst5": [],
                     "items": [],
                     "status": generation.get("status") or "OK",
+                    "rerank": generation.get("rerank") or aggregate_rerank_stats(generation.get("items") or []),
+                    "paligemma_rerank_loaded_count": generation.get("paligemma_rerank_loaded_count"),
+                    "clip_rerank_loaded_count": generation.get("clip_rerank_loaded_count"),
+                    "ocr_sources": generation.get("ocr_sources") or [],
+                    "perturbed_count": generation.get("perturbed_count"),
                 }
                 if skip_score:
                     systems_payload[system] = payload
@@ -1417,13 +1786,30 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
                         apply_preprocess=bool(args.preprocess),
                     )
                     details = enrich_ocr_diagnostics(list(scored.get("items") or []), weights_dir=weights_dir)
-                    persist_item_diagnostics(output_dir / dataset["name"] / f"{system}_eval", details)
+                    details = merge_generation_rerank_into_details(details, generation)
+                    eval_dir = output_dir / dataset["name"] / f"{system}_eval"
+                    persist_item_diagnostics(eval_dir, details)
+                    rerank_aggregate = aggregate_rerank_stats(details)
+                    persist_rerank_summary(eval_dir, rerank_aggregate)
+                    persist_rerank_summary(results_dir, rerank_aggregate)
                     metrics = enrich_category_breakdown(compact_metrics(scored), details, generation)
+                    hits, total = count_ocr_hits(details)
+                    metrics["ocr_hit_count"] = hits
+                    metrics["ocr_hit_total"] = total
+                    metrics["ocr_hits"] = f"{hits}/{total}"
                     worst = bottom_scoring_prompts(details, limit=5)
                     payload["metrics"] = metrics
                     payload["bottom5"] = worst
                     payload["worst5"] = worst
                     payload["items"] = details
+                    payload["ocr_hits"] = f"{hits}/{total}"
+                    payload["ocr_hit_count"] = hits
+                    payload["ocr_hit_total"] = total
+                    payload["rerank"] = rerank_aggregate
+                    payload["paligemma_rerank_loaded_count"] = rerank_aggregate["paligemma_rerank_loaded_count"]
+                    payload["clip_rerank_loaded_count"] = rerank_aggregate["clip_rerank_loaded_count"]
+                    payload["ocr_sources"] = rerank_aggregate["ocr_sources"]
+                    payload["perturbed_count"] = rerank_aggregate["perturbed_count"]
                     sources = metrics.get("score_sources") or {}
                     for key in merged_sources:
                         for value in sources.get(key) or []:
@@ -1458,6 +1844,29 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
     report["fallback_count"] = sum(
         int((dataset or {}).get("fallback_count") or 0) for dataset in (report.get("datasets") or {}).values()
     )
+    rerank_items: list[dict[str, Any]] = []
+    ocr_hit_count = 0
+    ocr_hit_total = 0
+    for dataset in (report.get("datasets") or {}).values():
+        for payload in (dataset.get("systems") or {}).values():
+            items = payload.get("items") or []
+            rerank_items.extend(item for item in items if isinstance(item, dict))
+            hits, total = count_ocr_hits(items)
+            ocr_hit_count += hits
+            ocr_hit_total += total
+            if items and not payload.get("ocr_hits"):
+                payload["ocr_hits"] = f"{hits}/{total}"
+                payload["ocr_hit_count"] = hits
+                payload["ocr_hit_total"] = total
+    report["rerank"] = aggregate_rerank_stats(rerank_items)
+    report["paligemma_rerank_loaded_count"] = report["rerank"]["paligemma_rerank_loaded_count"]
+    report["clip_rerank_loaded_count"] = report["rerank"]["clip_rerank_loaded_count"]
+    report["ocr_sources"] = report["rerank"]["ocr_sources"]
+    report["perturbed_count"] = report["rerank"]["perturbed_count"]
+    report["ocr_hit_count"] = ocr_hit_count
+    report["ocr_hit_total"] = ocr_hit_total
+    report["ocr_hits"] = f"{ocr_hit_count}/{ocr_hit_total}"
+    persist_rerank_summary(output_dir, report["rerank"])
 
     markdown_path = output_dir / "kaggle_eval_report.md"
     json_path = output_dir / "kaggle_eval_report.json"
@@ -1476,7 +1885,7 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
     print(f"  ocr: {report['score_sources'].get('ocr')}")
     print(f"  aesthetic: {report['score_sources'].get('aesthetic')}")
 
-    if args.require_real_scores and not report["real_scores"]:
+    if args.require_real_scores and not skip_score and not report["real_scores"]:
         raise SystemExit(
             "Real score sources were required. Expected "
             "vqa: ['paligemma'], ocr: ['paligemma'], aesthetic: ['clip']. "
@@ -1486,6 +1895,7 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> None:
+    configure_eval_logging()
     args = parse_args(argv)
     run_eval(args)
 
