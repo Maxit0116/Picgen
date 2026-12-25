@@ -12,6 +12,7 @@ from picgen.svg.constraints import SVGConstraints
 from picgen.vectorize.artifacts import (
     estimate_text_artifact_risk,
     is_dark_color,
+    suppress_text_overlays,
 )
 from picgen.vectorize.contour import Polygon, extract_polygons
 from picgen.vectorize.quantize import RGB, ImageLike, quantize_image
@@ -19,14 +20,14 @@ from picgen.vectorize.quantize import RGB, ImageLike, quantize_image
 _DEFAULT_CANVAS = 384
 _HARD_MAX_BYTES = 10000
 _DEFAULT_MAX_BYTES = 10000
-_TARGET_BYTES = 8200
-_TARGET_LOW_BYTES = 7000
-_TARGET_HIGH_BYTES = 9000
-_EPSILON_FINE = 0.0072
-_EPSILON_MID = 0.013
-_EPSILON_COARSE = 0.030
-_MAX_SEARCH_COLORS = 7
-_STRUCTURAL_AREA_RATIO = 0.0065
+_TARGET_BYTES = 9000
+_TARGET_LOW_BYTES = 7800
+_TARGET_HIGH_BYTES = 9600
+_EPSILON_FINE = 0.0056
+_EPSILON_MID = 0.011
+_EPSILON_COARSE = 0.028
+_MAX_SEARCH_COLORS = 10
+_STRUCTURAL_AREA_RATIO = 0.0048
 _SQUIGGLE_AREA_RATIO = 0.012
 _FIDELITY_SIMILAR = 0.018
 _STROKE_ATTR_RE = re.compile(
@@ -422,24 +423,51 @@ def _paint_polygons(
     return canvas
 
 
+def _as_canvas_rgb(image: ImageLike, canvas_size: int) -> np.ndarray:
+    from PIL import Image
+
+    if isinstance(image, Image.Image):
+        rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
+    else:
+        array = np.asarray(image)
+        if array.ndim == 2:
+            array = np.stack([array, array, array], axis=-1)
+        rgb = np.ascontiguousarray(array[..., :3], dtype=np.uint8)
+    if rgb.shape[0] == canvas_size and rgb.shape[1] == canvas_size:
+        return rgb
+    resized = Image.fromarray(rgb).resize(
+        (canvas_size, canvas_size),
+        Image.Resampling.LANCZOS,
+    )
+    return np.asarray(resized, dtype=np.uint8)
+
+
 def estimate_svg_fidelity(
     polygons: Sequence[Polygon],
     labels: np.ndarray,
     palette: Sequence[RGB],
     *,
     canvas_size: int,
+    reference: np.ndarray | None = None,
 ) -> float:
-    """Cheap reconstruction score in ``[0.0, 1.0]`` against the quantized raster."""
+    """Cheap reconstruction score in ``[0.0, 1.0]``.
+
+    When ``reference`` is omitted, fidelity is measured against the quantized
+    label map. Search uses the original raster so richer palettes are not
+    punished for reconstructing a harder target.
+    """
     if not palette:
         return 0.0
     bg = background_color(labels, palette)
     painted = _paint_polygons(polygons, bg, canvas_size)
-    reference = _labels_to_rgb(labels, palette)
-    if painted.shape != reference.shape:
+    target = reference if reference is not None else _labels_to_rgb(labels, palette)
+    if painted.shape != target.shape:
         return 0.0
-    delta = painted.astype(np.float32) - reference.astype(np.float32)
+    delta = painted.astype(np.float32) - target.astype(np.float32)
     mse = float(np.mean(delta * delta))
-    return float(1.0 / (1.0 + mse / (255.0 * 255.0)))
+    # Use a tighter scale than 8-bit peak error so real reconstruction gains
+    # remain visible to candidate search.
+    return float(1.0 / (1.0 + mse / 400.0))
 
 
 def polygons_to_svg(
@@ -561,13 +589,14 @@ def select_polygons_for_svg(
 
 
 def _color_search_order(n_colors: int) -> list[int]:
-    """Search nearby palettes without expanding a 6-color request toward 10."""
+    """Search nearby palettes, allowing a default 6-color request to try 8-10."""
     base = max(1, int(n_colors))
     order = [base]
     expand_cap = base if base > _MAX_SEARCH_COLORS else _MAX_SEARCH_COLORS
-    richer = min(expand_cap, base + 1)
-    if richer not in order:
-        order.append(richer)
+    for extra in (2, 4, 1):
+        richer = min(expand_cap, base + extra)
+        if richer not in order:
+            order.append(richer)
     if base > 2:
         poorer = max(2, base - 1)
         if poorer not in order:
@@ -583,6 +612,7 @@ def _candidate_metrics(
     *,
     canvas_size: int,
     budget: int,
+    reference: np.ndarray | None = None,
 ) -> dict[str, float]:
     selected = select_polygons_for_svg(
         polygons,
@@ -598,6 +628,7 @@ def _candidate_metrics(
             labels,
             palette,
             canvas_size=canvas_size,
+            reference=reference,
         ),
         "risk": estimate_text_artifact_risk(svg),
     }
@@ -652,6 +683,7 @@ def _search_svg_for_palette(
     canvas_size: int,
     low: int,
     target: int,
+    reference: np.ndarray | None = None,
 ) -> tuple[str, dict[str, float]]:
     pack_budget = budget
     settings = (
@@ -683,6 +715,7 @@ def _search_svg_for_palette(
             palette,
             canvas_size=canvas_size,
             budget=pack_budget,
+            reference=reference,
         )
         if _is_better_search_candidate(
             metrics,
@@ -709,6 +742,7 @@ def _search_svg_for_palette(
             palette,
             canvas_size=canvas_size,
             budget=pack_budget,
+            reference=reference,
         )
     return best_svg, best_metrics
 
@@ -725,9 +759,11 @@ def image_to_svg(
     budget, low, target = _budget_window(max_bytes, target_bytes)
     best_svg: str | None = None
     best_metrics: dict[str, float] | None = None
+    cleaned = suppress_text_overlays(image)
+    reference = _as_canvas_rgb(cleaned, canvas_size)
 
     for colors in _color_search_order(n_colors):
-        labels, palette = quantize_image(image, n_colors=colors, working_size=canvas_size)
+        labels, palette = quantize_image(cleaned, n_colors=colors, working_size=canvas_size)
         svg, metrics = _search_svg_for_palette(
             labels,
             palette,
@@ -735,6 +771,7 @@ def image_to_svg(
             canvas_size=canvas_size,
             low=low,
             target=target,
+            reference=reference,
         )
         if _is_better_search_candidate(
             metrics,
@@ -746,7 +783,7 @@ def image_to_svg(
             best_svg, best_metrics = svg, metrics
 
     if best_svg is None:
-        labels, palette = quantize_image(image, n_colors=n_colors, working_size=canvas_size)
+        labels, palette = quantize_image(cleaned, n_colors=n_colors, working_size=canvas_size)
         polygons = extract_polygons(labels, palette)
         best_svg = polygons_to_svg(
             polygons,
@@ -761,7 +798,7 @@ def image_to_svg(
     if len(encoded) <= budget and SVGConstraints().is_valid(best_svg):
         return best_svg
 
-    labels, palette = quantize_image(image, n_colors=max(1, n_colors), working_size=canvas_size)
+    labels, palette = quantize_image(cleaned, n_colors=max(1, n_colors), working_size=canvas_size)
     fallback = strip_stroke_attributes(
         polygons_to_svg(
             extract_polygons(labels, palette, epsilon_ratio=_EPSILON_COARSE),

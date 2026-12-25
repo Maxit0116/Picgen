@@ -3,6 +3,7 @@
 from picgen.vectorize.artifacts import (
     estimate_text_artifact_risk,
     estimate_text_artifact_risk_image,
+    suppress_text_overlays,
 )
 from picgen.vectorize.contour import Polygon, extract_polygons
 from picgen.vectorize.quantize import quantize_image
@@ -16,4 +17,5 @@ __all__ = [
     "image_to_svg",
     "polygons_to_svg",
     "quantize_image",
+    "suppress_text_overlays",
 ]

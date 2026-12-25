@@ -14,7 +14,7 @@ from PIL import Image
 from picgen.svg.constraints import SVGConstraints
 from picgen.svg.sanitize import ensure_valid_svg, sanitize_svg
 from picgen.vectorize.quantize import ImageLike
-from picgen.vectorize.artifacts import estimate_text_artifact_risk
+from picgen.vectorize.artifacts import estimate_text_artifact_risk, suppress_text_overlays
 from picgen.vectorize.to_svg import compact_hex_color, compact_path_d, image_to_svg
 
 LOGGER = logging.getLogger("picgen.vectorize.vtracer")
@@ -22,9 +22,9 @@ LOGGER = logging.getLogger("picgen.vectorize.vtracer")
 _DEFAULT_CANVAS = 384
 _HARD_MAX_BYTES = 10000
 _DEFAULT_BYTE_BUDGET = 10000
-_TARGET_BYTES = 8200
-_TARGET_LOW_BYTES = 7000
-_TARGET_HIGH_BYTES = 9000
+_TARGET_BYTES = 9000
+_TARGET_LOW_BYTES = 7800
+_TARGET_HIGH_BYTES = 9600
 _SVG_NS = "http://www.w3.org/2000/svg"
 _COLOR_ATTRS = ("fill", "stroke", "stop-color", "flood-color", "lighting-color", "color")
 _WHITESPACE_RE = re.compile(r">\s+<")
@@ -33,8 +33,8 @@ _WHITESPACE_RE = re.compile(r">\s+<")
 _VTRACER_ATTEMPTS: tuple[dict[str, Any], ...] = (
     {
         "mode": "polygon",
-        "filter_speckle": 8,
-        "max_colors": 7,
+        "filter_speckle": 6,
+        "max_colors": 10,
         "path_precision": 1,
         "optimize": 2,
         "simplify": 1.0,
@@ -42,8 +42,8 @@ _VTRACER_ATTEMPTS: tuple[dict[str, Any], ...] = (
     },
     {
         "mode": "polygon",
-        "filter_speckle": 10,
-        "max_colors": 6,
+        "filter_speckle": 8,
+        "max_colors": 8,
         "path_precision": 1,
         "optimize": 2,
         "simplify": 1.2,
@@ -52,7 +52,7 @@ _VTRACER_ATTEMPTS: tuple[dict[str, Any], ...] = (
     {
         "mode": "polygon",
         "filter_speckle": 8,
-        "max_colors": 6,
+        "max_colors": 7,
         "path_precision": 1,
         "optimize": 2,
         "simplify": 1.5,
@@ -131,7 +131,11 @@ def _smooth_for_trace(image: Image.Image) -> Image.Image:
         return image
     smoothed = cv2.bilateralFilter(array, 7, 48.0, 7.0)
     smoothed = cv2.medianBlur(smoothed, 3)
-    return Image.fromarray(smoothed, mode="RGB")
+    from picgen.vectorize.quantize import _restore_bright_specks
+
+    restored = _restore_bright_specks(array, smoothed)
+    cleaned = suppress_text_overlays(restored)
+    return Image.fromarray(cleaned, mode="RGB")
 
 
 def _png_bytes(image: Image.Image) -> bytes:

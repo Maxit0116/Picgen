@@ -12,9 +12,9 @@ from picgen.vectorize.quantize import RGB
 
 Ring: TypeAlias = tuple[tuple[int, int], ...]
 
-_DEFAULT_MIN_AREA_RATIO = 0.00155
+_DEFAULT_MIN_AREA_RATIO = 0.00105
 _MIN_BBOX_SIDE = 4
-_MIN_SPECKLE_SIDE = 7
+_MIN_SPECKLE_SIDE = 6
 _DARK_LUMA = 86.0
 _SQUIGGLE_AREA_RATIO = 0.012
 
@@ -49,11 +49,15 @@ def _simplify(contour: np.ndarray, epsilon_ratio: float) -> np.ndarray | None:
     return approx
 
 
-def _denoise_mask(mask: np.ndarray) -> np.ndarray:
+def _denoise_mask(mask: np.ndarray, *, close_size: int = 3) -> np.ndarray:
     """Drop isolated speckles, then close pinholes along subject edges."""
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    opened = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
-    closed = cv2.morphologyEx(opened, cv2.MORPH_CLOSE, kernel, iterations=1)
+    open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    close_kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE,
+        (max(3, int(close_size)), max(3, int(close_size))),
+    )
+    opened = cv2.morphologyEx(mask, cv2.MORPH_OPEN, open_kernel, iterations=1)
+    closed = cv2.morphologyEx(opened, cv2.MORPH_CLOSE, close_kernel, iterations=1)
     return closed
 
 
@@ -71,19 +75,8 @@ def _is_dark_squiggle(
     """Drop thin dark high-contrast fragments that read as handwriting."""
     if _luminance(color) > _DARK_LUMA:
         return False
-    if area >= canvas_area * 0.035:
-        return False
     _x, _y, width, height = cv2.boundingRect(contour)
-    short_side = min(width, height)
-    long_side = max(width, height)
-    bbox_area = float(max(1, width * height))
-    solidity = area / bbox_area
-    thin = short_side <= 12 and long_side >= 18
-    elongated = long_side / max(1, short_side) >= 3.2
-    sparse = solidity < 0.34
-    small = area < canvas_area * _SQUIGGLE_AREA_RATIO
-    band = thin and long_side >= 28
-    return bool(band or (small and (thin or elongated or sparse)))
+    return _is_dark_squiggle_box(area, width, height, canvas_area)
 
 
 def _is_negligible_contour(
@@ -95,9 +88,13 @@ def _is_negligible_contour(
     canvas_area: float | None = None,
 ) -> bool:
     """Return True for speckles that waste bytes and vanish under preprocessing."""
-    if area < area_floor:
-        return True
     _x, _y, width, height = cv2.boundingRect(contour)
+    if area < area_floor:
+        # Compact bright highlights such as stars are smaller than texture floors.
+        if color is not None and _luminance(color) >= 180.0 and area >= 8.0:
+            if width >= 4 and height >= 4 and (area / float(max(1, width * height))) >= 0.45:
+                return False
+        return True
     if width < _MIN_BBOX_SIDE or height < _MIN_BBOX_SIDE:
         return True
     if max(width, height) < _MIN_SPECKLE_SIDE and area < area_floor * 2.0:
@@ -112,6 +109,52 @@ def _is_negligible_contour(
         if _is_dark_squiggle(contour, area, color, canvas_area):
             return True
     return False
+
+
+def absorb_dark_fragments(labels: np.ndarray, palette: Sequence[RGB]) -> np.ndarray:
+    """Fold thin dark ripple and signature fragments into neighboring fills."""
+    if labels.size == 0 or not palette:
+        return labels
+
+    output = labels.copy()
+    canvas_area = float(labels.size)
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    for color_index, color in enumerate(palette):
+        if _luminance(color) > _DARK_LUMA:
+            continue
+        mask = np.where(output == color_index, 255, 0).astype(np.uint8)
+        if int(mask.max()) == 0:
+            continue
+        count, components, stats, _centroids = cv2.connectedComponentsWithStats(mask, 8)
+        for index in range(1, count):
+            area = float(stats[index, cv2.CC_STAT_AREA])
+            x, y, width, height = (int(v) for v in stats[index, :4])
+            component = components == index
+            if not _is_dark_squiggle_box(area, width, height, canvas_area):
+                continue
+            dilated = cv2.dilate(component.astype(np.uint8), kernel, iterations=1).astype(bool)
+            neighbor_labels = output[dilated & ~component]
+            neighbor_labels = neighbor_labels[neighbor_labels != color_index]
+            if neighbor_labels.size == 0:
+                continue
+            values, counts = np.unique(neighbor_labels, return_counts=True)
+            winner = int(values[int(np.argmax(counts))])
+            output[component] = winner
+    return output
+
+
+def _is_dark_squiggle_box(area: float, width: int, height: int, canvas_area: float) -> bool:
+    if area >= canvas_area * 0.035:
+        return False
+    short_side = min(width, height)
+    long_side = max(width, height)
+    solidity = area / float(max(1, width * height))
+    thin = short_side <= 12 and long_side >= 18
+    elongated = long_side / max(1, short_side) >= 3.2
+    sparse = solidity < 0.34
+    small = area < canvas_area * _SQUIGGLE_AREA_RATIO
+    band = thin and long_side >= 28
+    return bool(band or (small and (thin or elongated or sparse)))
 
 
 def extract_polygons(
@@ -132,6 +175,9 @@ def extract_polygons(
     if not palette:
         return []
 
+    if denoise:
+        labels = absorb_dark_fragments(labels, palette)
+
     height, width = labels.shape
     canvas_area = float(height * width)
     area_floor = canvas_area * _DEFAULT_MIN_AREA_RATIO if min_area is None else float(min_area)
@@ -141,7 +187,10 @@ def extract_polygons(
     for color_index, color in enumerate(palette):
         mask = np.where(labels == color_index, 255, 0).astype(np.uint8)
         if denoise:
-            mask = _denoise_mask(mask)
+            # Reconnect fragmented subject fills, but keep dark masks tight so
+            # ripple bands and signature-like strokes do not merge.
+            close_size = 3 if _luminance(color) <= _DARK_LUMA else 5
+            mask = _denoise_mask(mask, close_size=close_size)
         if int(mask.max()) == 0:
             continue
 

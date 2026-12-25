@@ -20,8 +20,17 @@ _BILATERAL_SIGMA_COLOR = 48.0
 _BILATERAL_SIGMA_SPACE = 7.0
 _MEDIAN_KSIZE = 3
 _LABEL_MEDIAN_KSIZE = 3
-_MIN_COMPONENT_AREA = 28
-_RARE_COLOR_FRACTION = 0.0024
+_MIN_COMPONENT_AREA = 20
+_RARE_COLOR_FRACTION = 0.0018
+_FRAGMENT_MEDIAN_AREA = 480.0
+_FRAGMENT_MIN_COMPONENTS = 8
+_FRAGMENT_COLOR_DISTANCE = 34.0
+_CLOSE_COLOR_DISTANCE = 20.0
+_DARK_BLOB_LUMA = 86.0
+_DARK_BLOB_MIN_COMPONENTS = 6
+_DARK_BLOB_MAX_AREA_RATIO = 0.018
+_STAR_MIN_LUMA = 188.0
+_STAR_CONTRAST = 36.0
 
 
 def _as_uint8_rgb(image: ImageLike) -> np.ndarray:
@@ -80,6 +89,45 @@ def _seed_opencv(seed: int) -> None:
     import cv2
 
     cv2.setRNGSeed(_normalize_seed(seed))
+
+
+def _luminance(color: RGB) -> float:
+    r, g, b = (int(color[0]), int(color[1]), int(color[2]))
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def _restore_bright_specks(original: np.ndarray, smoothed: np.ndarray) -> np.ndarray:
+    """Put compact star-like highlights back after smoothing removes them."""
+    import cv2
+
+    if original.shape != smoothed.shape or original.size == 0:
+        return smoothed
+    gray = cv2.cvtColor(original, cv2.COLOR_RGB2GRAY)
+    local = cv2.medianBlur(gray, 9)
+    bright = (gray >= _STAR_MIN_LUMA) & (gray.astype(np.int16) >= local.astype(np.int16) + _STAR_CONTRAST)
+    mask = np.where(bright, 255, 0).astype(np.uint8)
+    if int(mask.max()) == 0:
+        return smoothed
+    count, components, stats, _centroids = cv2.connectedComponentsWithStats(mask, 8)
+    restored = smoothed.copy()
+    kept = 0
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    for index in range(1, count):
+        area = int(stats[index, cv2.CC_STAT_AREA])
+        width = int(stats[index, cv2.CC_STAT_WIDTH])
+        height = int(stats[index, cv2.CC_STAT_HEIGHT])
+        if area < 2 or area > 28 or max(width, height) > 8:
+            continue
+        component = components == index
+        if float(local[component].mean()) > 150.0:
+            continue
+        dilated = cv2.dilate(component.astype(np.uint8), kernel, iterations=2).astype(bool)
+        color = np.median(original[component], axis=0)
+        restored[dilated] = np.clip(np.rint(color), 0, 255).astype(np.uint8)
+        kept += 1
+        if kept >= 36:
+            break
+    return restored
 
 
 def _edge_preserving_smooth(rgb: np.ndarray) -> np.ndarray:
@@ -272,6 +320,142 @@ def _merge_rare_colors(
     return _compact_palette(merged_labels, palette)
 
 
+def _component_stats(labels: np.ndarray, palette_size: int) -> list[tuple[int, float, int]]:
+    import cv2
+
+    stats_out: list[tuple[int, float, int]] = []
+    for index in range(palette_size):
+        mask = np.where(labels == index, 255, 0).astype(np.uint8)
+        count, _components, stats, _centroids = cv2.connectedComponentsWithStats(mask, 8)
+        if count <= 1:
+            stats_out.append((0, 0.0, 0))
+            continue
+        areas = stats[1:, cv2.CC_STAT_AREA]
+        stats_out.append((int(count - 1), float(np.median(areas)), int(areas.sum())))
+    return stats_out
+
+
+def _merge_fragmented_colors(
+    labels: np.ndarray,
+    palette: list[RGB],
+) -> tuple[np.ndarray, list[RGB]]:
+    """Fold high-frequency near-duplicate colors back into neighboring fills."""
+    if len(palette) <= 2:
+        return labels, palette
+
+    merged_labels = labels.copy()
+    merged_palette = list(palette)
+    for _ in range(16):
+        stats = _component_stats(merged_labels, len(merged_palette))
+        centers = np.asarray(merged_palette, dtype=np.float32)
+        order = sorted(range(len(merged_palette)), key=lambda index: (stats[index][1], -stats[index][0], index))
+        chosen: tuple[int, int] | None = None
+        for index in order:
+            components, median_area, pixels = stats[index]
+            if pixels <= 0 or components < _FRAGMENT_MIN_COMPONENTS or median_area > _FRAGMENT_MEDIAN_AREA:
+                continue
+            best_index = -1
+            best_distance = 1e9
+            distance_limit = 20.0 if median_area > 320.0 else _FRAGMENT_COLOR_DISTANCE
+            for other in range(len(merged_palette)):
+                if other == index or stats[other][2] <= 0:
+                    continue
+                distance = float(np.linalg.norm(centers[index] - centers[other]))
+                if distance <= distance_limit and distance < best_distance and stats[other][1] >= median_area * 0.8:
+                    best_distance = distance
+                    best_index = other
+            if best_index >= 0:
+                chosen = (index, best_index)
+                break
+        if chosen is None:
+            break
+        source, target = chosen
+        merged_labels[merged_labels == source] = target
+        merged_labels, merged_palette = _compact_palette(merged_labels, merged_palette)
+        merged_labels, merged_palette = _sort_palette(merged_labels, merged_palette)
+    return merged_labels, merged_palette
+
+
+def _merge_close_colors(
+    labels: np.ndarray,
+    palette: list[RGB],
+    *,
+    max_distance: float = _CLOSE_COLOR_DISTANCE,
+) -> tuple[np.ndarray, list[RGB]]:
+    """Merge palette entries that are too close to survive scoring filters."""
+    if len(palette) <= 2:
+        return labels, palette
+
+    merged_labels = labels.copy()
+    merged_palette = list(palette)
+    for _ in range(16):
+        if len(merged_palette) <= 2:
+            break
+        counts = np.bincount(merged_labels.ravel(), minlength=len(merged_palette))
+        centers = np.asarray(merged_palette, dtype=np.float32)
+        best: tuple[float, int, int] | None = None
+        for left in range(len(merged_palette)):
+            for right in range(left + 1, len(merged_palette)):
+                distance = float(np.linalg.norm(centers[left] - centers[right]))
+                if distance <= max_distance and (best is None or distance < best[0]):
+                    best = (distance, left, right)
+        if best is None:
+            break
+        _distance, left, right = best
+        source, target = (left, right) if int(counts[left]) < int(counts[right]) else (right, left)
+        merged_labels[merged_labels == source] = target
+        merged_labels, merged_palette = _compact_palette(merged_labels, merged_palette)
+        merged_labels, merged_palette = _sort_palette(merged_labels, merged_palette)
+    return merged_labels, merged_palette
+
+
+def _absorb_repeated_dark_blobs(
+    labels: np.ndarray,
+    palette: list[RGB],
+) -> tuple[np.ndarray, list[RGB]]:
+    """Reassign repeated dark texture blobs that read as ripples or handwriting."""
+    import cv2
+
+    if len(palette) <= 1 or labels.size == 0:
+        return labels, palette
+
+    output = labels.copy()
+    canvas_area = float(labels.size)
+    max_area = canvas_area * _DARK_BLOB_MAX_AREA_RATIO
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    for color_index, color in enumerate(palette):
+        if _luminance(color) > _DARK_BLOB_LUMA:
+            continue
+        mask = np.where(output == color_index, 255, 0).astype(np.uint8)
+        if int(mask.max()) == 0:
+            continue
+        count, components, stats, _centroids = cv2.connectedComponentsWithStats(mask, 8)
+        if count - 1 < _DARK_BLOB_MIN_COMPONENTS:
+            continue
+        areas = stats[1:, cv2.CC_STAT_AREA]
+        if float(np.median(areas)) > max_area:
+            continue
+        for index in range(1, count):
+            area = float(stats[index, cv2.CC_STAT_AREA])
+            if area > max_area:
+                continue
+            component = components == index
+            dilated = cv2.dilate(component.astype(np.uint8), kernel, iterations=1).astype(bool)
+            neighbor_labels = output[dilated & ~component]
+            neighbor_labels = neighbor_labels[neighbor_labels != color_index]
+            if neighbor_labels.size == 0:
+                continue
+            values, neighbor_counts = np.unique(neighbor_labels, return_counts=True)
+            winner = int(values[int(np.argmax(neighbor_counts))])
+            if winner < 0 or winner >= len(palette):
+                continue
+            if _luminance(palette[winner]) <= _luminance(color) + 18.0:
+                continue
+            output[component] = winner
+    compacted_labels, compacted_palette = _compact_palette(output, palette)
+    return _sort_palette(compacted_labels, compacted_palette)
+
+
 def _cleanup_quantized(
     labels: np.ndarray,
     palette: list[RGB],
@@ -280,7 +464,57 @@ def _cleanup_quantized(
     cleaned = _absorb_small_components(cleaned, _MIN_COMPONENT_AREA)
     cleaned, compacted = _compact_palette(cleaned, palette)
     cleaned, compacted = _merge_rare_colors(cleaned, compacted)
+    cleaned, compacted = _merge_fragmented_colors(cleaned, compacted)
+    cleaned, compacted = _absorb_repeated_dark_blobs(cleaned, compacted)
+    cleaned, compacted = _merge_close_colors(cleaned, compacted)
+    cleaned = _median_labels(cleaned)
+    cleaned = _absorb_small_components(cleaned, _MIN_COMPONENT_AREA)
+    cleaned, compacted = _compact_palette(cleaned, compacted)
     return _sort_palette(cleaned, compacted)
+
+
+def _stamp_bright_specks(
+    original: np.ndarray,
+    labels: np.ndarray,
+    palette: list[RGB],
+) -> tuple[np.ndarray, list[RGB]]:
+    """Keep compact star-like highlights that cleanup would otherwise erase."""
+    import cv2
+
+    if original.size == 0 or labels.size == 0:
+        return labels, palette
+    gray = cv2.cvtColor(original, cv2.COLOR_RGB2GRAY)
+    local = cv2.medianBlur(gray, 9)
+    bright = (gray >= _STAR_MIN_LUMA) & (gray.astype(np.int16) >= local.astype(np.int16) + _STAR_CONTRAST)
+    mask = np.where(bright, 255, 0).astype(np.uint8)
+    if int(mask.max()) == 0:
+        return labels, palette
+
+    count, components, stats, _centroids = cv2.connectedComponentsWithStats(mask, 8)
+    output = labels.copy()
+    stamped_palette = list(palette)
+    color_index: dict[RGB, int] = {color: index for index, color in enumerate(stamped_palette)}
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    kept = 0
+    for index in range(1, count):
+        area = int(stats[index, cv2.CC_STAT_AREA])
+        width = int(stats[index, cv2.CC_STAT_WIDTH])
+        height = int(stats[index, cv2.CC_STAT_HEIGHT])
+        if area < 2 or area > 28 or max(width, height) > 8:
+            continue
+        component = components == index
+        if float(local[component].mean()) > 150.0:
+            continue
+        color = tuple(int(v) for v in np.median(original[component], axis=0))
+        if color not in color_index:
+            color_index[color] = len(stamped_palette)
+            stamped_palette.append(color)  # type: ignore[arg-type]
+        dilated = cv2.dilate(component.astype(np.uint8), kernel, iterations=1).astype(bool)
+        output[dilated] = color_index[color]
+        kept += 1
+        if kept >= 36:
+            break
+    return _sort_palette(output, stamped_palette)
 
 
 def _kmeans_quantize(
@@ -334,16 +568,19 @@ def quantize_image(
     if n_colors < 1:
         raise ValueError("n_colors must be at least 1")
 
-    rgb = _edge_preserving_smooth(_resize_rgb(_as_uint8_rgb(image), working_size))
+    resized = _resize_rgb(_as_uint8_rgb(image), working_size)
+    rgb = _restore_bright_specks(resized, _edge_preserving_smooth(resized))
     unique = np.unique(rgb.reshape(-1, 3), axis=0)
     if unique.shape[0] <= n_colors:
         labels, palette = _palette_from_unique(rgb)
-        return _cleanup_quantized(labels, palette)
+        labels, palette = _cleanup_quantized(labels, palette)
+        return _stamp_bright_specks(resized, labels, palette)
 
     cluster_count = min(n_colors, int(unique.shape[0]))
     if cluster_count == 1:
         mean = _as_rgb_tuple(np.rint(rgb.reshape(-1, 3).mean(axis=0)).astype(np.int32))
         labels = np.zeros(rgb.shape[:2], dtype=np.int32)
-        return labels, [mean]
+        return _stamp_bright_specks(resized, labels, [mean])
 
-    return _kmeans_quantize(rgb, cluster_count, seed=seed)
+    labels, palette = _kmeans_quantize(rgb, cluster_count, seed=seed)
+    return _stamp_bright_specks(resized, labels, palette)
