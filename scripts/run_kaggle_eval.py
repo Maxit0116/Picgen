@@ -63,6 +63,38 @@ DIFFUSION_SYSTEMS = {
 
 DEFAULT_SYSTEMS = ("default_svg", "template", "sd-turbo", "sdxl-turbo", "SSD-1B")
 SMOKE_SYSTEMS = ("default_svg", "template")
+# Closest Round 0 sd-turbo eval recipe the current CLI can express.
+# Later optional features stay off. preprocess-aware rerank defaults on, so
+# the control must pass --no-preprocess-aware-rerank.
+SD_TURBO_BASELINE = {
+    "name": "sd-turbo-baseline",
+    "system": "sd-turbo",
+    "candidates": 2,
+    "vectorizer": "opencv",
+    "ocr_guard": False,
+    "metric_opt": False,
+    "metric_opt_raster_enhance": False,
+    "preprocess_aware_rerank": False,
+    "dual_vectorizer": False,
+    "hybrid_llm_svg": False,
+}
+SD_TURBO_BASELINE_FLAGS = (
+    "--systems",
+    "sd-turbo",
+    "--candidates",
+    "2",
+    "--vectorizer",
+    "opencv",
+    "--no-preprocess-aware-rerank",
+)
+# Unconditional defaults that drifted after Round 0 and cannot be restored
+# from this CLI without generation / vectorize / eval source changes.
+SD_TURBO_BASELINE_CLI_GAPS = (
+    "OpenCV vectorizer internals now use a 10000-byte hard cap, palette cleanup, speckle filtering, and text-like artifact suppression; Round 0 packed to a 9500-byte default.",
+    "Diffusion prompt templates and category-aware prompt building differ from the Round 0 strings.",
+    "Candidate rerank uses the current score_item path; only preprocess-aware rerank is CLI-switchable.",
+    "Scoring uses the current real PaliGemma / CLIP stack required by --require-real-scores.",
+)
 CATEGORY_ORDER = ("landscapes", "abstract", "fashion")
 SCORE_KEYS = (
     "mean_final",
