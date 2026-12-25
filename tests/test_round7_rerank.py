@@ -221,7 +221,7 @@ def test_overlay_suppression_recovers_when_every_candidate_is_ocr_dirty(monkeypa
     monkeypatch.setattr("picgen.generate.pipeline.image_to_svg", fake_vectorize)
     monkeypatch.setattr(
         "picgen.generate.pipeline.suppress_text_overlays",
-        lambda image: Image.new("RGB", (32, 32), (210, 210, 210)),
+        lambda image, **_kwargs: Image.new("RGB", (32, 32), (210, 210, 210)),
     )
 
     def fake_score(svg_code: str, **kwargs):

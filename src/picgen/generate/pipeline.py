@@ -47,6 +47,11 @@ OCR_HALLUCINATION_PENALTY_FLOOR = 0.99
 # first OCR-clean dual-view score reached 0.70. Official c6 then recorded
 # candidates_total=2 on 6/15 prompts. Round 7 scores every generated candidate.
 PALIGEMMA_EVAL_ALL_CANDIDATES_MAX = 8
+# When every scored candidate stays OCR-dirty, generate this many extra seeds.
+# Round 7 c6 recovered holdout d4b02f from candidate index 4; c4 never drew
+# that seed, so a dirty-only retry can reach later rasters without changing
+# OCR-clean official items.
+OCR_RECOVERY_EXTRA_CANDIDATES = 2
 VECTORIZE_OCR_PERTURBATIONS: tuple[dict[str, Any], ...] = (
     {"n_colors": 8, "epsilon_ratio": 0.011},
     {"n_colors": 8},
@@ -841,6 +846,37 @@ class DiffusionSvgBackend:
         finally:
             self._restore_diffusion_after_scoring()
 
+        if winner is not None and not winner.get("ocr_clean"):
+            extra_stage1 = self._collect_ocr_recovery_candidates(
+                description,
+                questions,
+                started,
+            )
+            if extra_stage1:
+                stage1.extend(extra_stage1)
+                self._prepare_paligemma_scoring()
+                try:
+                    extra_evaluated = self._score_stage2_candidates(
+                        extra_stage1,
+                        description,
+                        questions,
+                    )
+                    evaluated.extend(extra_evaluated)
+                    if extra_evaluated:
+                        winner = max(evaluated, key=paligemma_selection_key)
+                    if winner is not None and not winner.get("ocr_clean"):
+                        recovered = self._recover_ocr_clean_candidates(
+                            winner,
+                            extra_stage1,
+                            description,
+                            questions,
+                        )
+                        if recovered:
+                            evaluated.extend(recovered)
+                            winner = max(evaluated, key=paligemma_selection_key)
+                finally:
+                    self._restore_diffusion_after_scoring()
+
         if not evaluated:
             # Fall back to the Stage-1 CLIP winner if Stage 2 produced nothing.
             winner = stage1[0]
@@ -936,6 +972,69 @@ class DiffusionSvgBackend:
                     self.time_budget_seconds,
                 )
                 break
+        return collected
+
+    def _collect_ocr_recovery_candidates(
+        self,
+        description: str,
+        questions: list[dict[str, Any]] | None,
+        started: float,
+    ) -> list[dict[str, Any]]:
+        """Generate extra seeded rasters only after every scored candidate stayed dirty."""
+        extra = max(0, int(OCR_RECOVERY_EXTRA_CANDIDATES))
+        if extra <= 0:
+            return []
+        LOGGER.info(
+            "OCR recovery still dirty; generating %s extra candidate seeds",
+            extra,
+        )
+        collected: list[dict[str, Any]] = []
+        for offset, image in self._iter_candidate_images(
+            description,
+            started=started,
+            start_index=self.candidates,
+            count=extra,
+        ):
+            if self._cancel.is_set() and collected:
+                LOGGER.info("generation cancelled during OCR recovery after candidate=%s", offset)
+                break
+            working_image, guard_report = self._prepare_working_image(offset, image)
+            for vectorizer in self._active_vectorizers():
+                svg = ensure_valid_svg(self._vectorize(working_image, vectorizer))
+                svg = self._maybe_metric_opt_svg(offset, svg, working_image, description, vectorizer)
+                stage1_metrics = self._stage1_clip_score(
+                    svg, description, questions, offset, vectorizer
+                )
+                stage1_score = combine_rerank_score(
+                    stage1_metrics,
+                    aesthetic_weight=self.aesthetic_weight,
+                    alignment_weight=self.alignment_weight,
+                )
+                if self.preprocess_aware_rerank:
+                    stage1_score = conservative_view_score(stage1_metrics, stage1_score)
+                if guard_report is not None:
+                    stage1_score = rerank_priority(stage1_score, guard_report)
+                record = {
+                    "index": offset,
+                    "image": working_image,
+                    "svg": svg,
+                    "vectorizer": vectorizer,
+                    "stage1_score": float(stage1_score),
+                    "stage1_metrics": stage1_metrics,
+                    "guard_report": guard_report,
+                    "perturbed": False,
+                }
+                collected.append(record)
+                if self._constraints.is_valid(svg):
+                    self._record_completed(offset, svg, float(stage1_score))
+            if self._time_budget_exhausted(started) and collected:
+                LOGGER.info(
+                    "time budget exhausted during OCR recovery after candidate=%s budget=%.3fs",
+                    offset,
+                    self.time_budget_seconds,
+                )
+                break
+        collected.sort(key=lambda item: float(item.get("stage1_score") or 0.0), reverse=True)
         return collected
 
     def _prepare_working_image(self, index: int, image: Any) -> tuple[Any, dict[str, Any] | None]:
@@ -1305,36 +1404,40 @@ class DiffusionSvgBackend:
                 continue
             ordered.append(candidate)
         LOGGER.info("selected candidate is OCR-dirty; retrying overlay suppression")
-        for candidate in ordered:
-            image = candidate.get("image")
-            vectorizer = str(candidate.get("vectorizer") or "opencv")
-            if image is None or vectorizer != "opencv":
-                continue
-            try:
-                cleaned = suppress_text_overlays(image)
-            except Exception:
-                LOGGER.debug("overlay suppression failed", exc_info=True)
-                continue
-            suppressed_svg = self._vectorize(cleaned, "opencv", suppress_overlays=False)
-            if not suppressed_svg:
-                continue
-            suppressed_svg = ensure_valid_svg(suppressed_svg)
-            if suppressed_svg in seen_svg or not self._constraints.is_valid(suppressed_svg):
-                continue
-            seen_svg.add(suppressed_svg)
-            scored = self._score_paligemma_candidate(
-                {**candidate, "svg": suppressed_svg, "perturbed": True},
-                description,
-                questions,
-                perturbed=True,
-            )
-            extras.append(scored)
-            if scored.get("ocr_clean"):
-                LOGGER.info(
-                    "overlay suppression recovered an OCR-clean candidate from index=%s",
-                    candidate.get("index"),
+        for aggressive in (False, True):
+            for candidate in ordered:
+                image = candidate.get("image")
+                vectorizer = str(candidate.get("vectorizer") or "opencv")
+                if image is None or vectorizer != "opencv":
+                    continue
+                try:
+                    cleaned = suppress_text_overlays(image, aggressive=aggressive)
+                except TypeError:
+                    cleaned = suppress_text_overlays(image)
+                except Exception:
+                    LOGGER.debug("overlay suppression failed", exc_info=True)
+                    continue
+                suppressed_svg = self._vectorize(cleaned, "opencv", suppress_overlays=False)
+                if not suppressed_svg:
+                    continue
+                suppressed_svg = ensure_valid_svg(suppressed_svg)
+                if suppressed_svg in seen_svg or not self._constraints.is_valid(suppressed_svg):
+                    continue
+                seen_svg.add(suppressed_svg)
+                scored = self._score_paligemma_candidate(
+                    {**candidate, "svg": suppressed_svg, "perturbed": True},
+                    description,
+                    questions,
+                    perturbed=True,
                 )
-                break
+                extras.append(scored)
+                if scored.get("ocr_clean"):
+                    LOGGER.info(
+                        "overlay suppression recovered an OCR-clean candidate from index=%s aggressive=%s",
+                        candidate.get("index"),
+                        aggressive,
+                    )
+                    return extras
         return extras
 
     def _vectorize_perturbed(self, image: Any, params: dict[str, Any]) -> str | None:
@@ -1568,9 +1671,17 @@ class DiffusionSvgBackend:
                 active.append(name)
         return tuple(active) or ("opencv",)
 
-    def _iter_candidate_images(self, description: str, started: float | None = None):
+    def _iter_candidate_images(
+        self,
+        description: str,
+        started: float | None = None,
+        start_index: int = 0,
+        count: int | None = None,
+    ):
         """Yield rasters one candidate at a time so timeouts can keep finished SVGs."""
         diffusion = self.diffusion
+        total = self.candidates if count is None else max(0, int(count))
+        first = max(0, int(start_index))
         can_step = all(hasattr(diffusion, attr) for attr in ("generate_candidates", "candidates", "seed"))
         if not can_step:
             images = diffusion.generate_candidates(description)
@@ -1585,10 +1696,11 @@ class DiffusionSvgBackend:
         original_candidates = diffusion.candidates
         original_seed = diffusion.seed
         try:
-            for index in range(self.candidates):
-                if self._cancel.is_set() and index > 0:
+            for offset in range(total):
+                index = first + offset
+                if self._cancel.is_set() and (offset > 0 or first > 0):
                     break
-                if index > 0 and started is not None and self._time_budget_exhausted(started):
+                if (offset > 0 or first > 0) and started is not None and self._time_budget_exhausted(started):
                     LOGGER.info(
                         "time budget exhausted before candidate=%s budget=%.3fs",
                         index,
