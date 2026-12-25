@@ -448,10 +448,10 @@ def test_round1_notebook_mentions_eval_matrix_and_no_submission():
     notebook = json.loads((ROOT / "notebooks" / "kaggle_full_eval.ipynb").read_text(encoding="utf-8"))
     text = package_kaggle.notebook_source_text(notebook)
     assert "paligemma2-10b-mix-448" in text
-    assert "sd-turbo-opt" in text
-    assert "sd-turbo-clean" in text
-    assert "sdxl-turbo-opt" in text
-    assert "ssd-1b-opt" in text
+    assert "sd-turbo-baseline" in text
+    assert "sd-turbo-c4" in text
+    assert "sd-turbo-c4-preon" in text
+    assert "sdxl-turbo-clean" in text
     assert "kaggle_holdout" in text or "--dataset\", \"holdout\"" in text or '"holdout"' in text
     assert "picgen_full_eval_summary.md" in text
     assert "picgen_full_eval_summary.csv" in text
