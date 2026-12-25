@@ -113,7 +113,23 @@ REAL_SCORE_SOURCES = {
 LOGGER = logging.getLogger("picgen.run_kaggle_eval")
 OCR_HIT_PENALTY_FLOOR = 0.99
 OCR_HIT_CHAR_LIMIT = 4
-PALIGEMMA_OCR_SOURCES = (None, "paligemma")
+PALIGEMMA_OCR_SOURCES = ("paligemma",)
+_RERANK_SUMMARY_KEYS = (
+    "paligemma_rerank_enabled",
+    "paligemma_loaded",
+    "clip_loaded",
+    "ocr_source",
+    "ocr_sources",
+    "perturbed_count",
+    "selected_candidate_index",
+    "selected_perturbed",
+    "candidates_total",
+    "candidates_clean",
+    "selected_ocr_raw_chars",
+    "selected_ocr_pre_chars",
+    "selected_final_off",
+    "selected_final_on",
+)
 
 KAGGLE_INPUT = Path("/kaggle/input")
 KAGGLE_WORKING = Path("/kaggle/working")
@@ -601,7 +617,60 @@ def _item_fell_back(svg: str, raised: bool, model: Model | None = None) -> bool:
     return False
 
 
+def _rerank_summary_mapping(stats: Any) -> dict[str, Any]:
+    """Read generate-level rerank fields from dicts, _RerankStats.summary, or attributes."""
+    if stats is None:
+        return {}
+    mapping: dict[str, Any] = {}
+    if isinstance(stats, dict):
+        mapping.update(stats)
+        nested = stats.get("summary")
+        if isinstance(nested, dict):
+            for key, value in nested.items():
+                mapping.setdefault(key, value)
+        return mapping
+    summary = getattr(stats, "summary", None)
+    if isinstance(summary, dict):
+        mapping.update(summary)
+    getter = getattr(stats, "get", None)
+    for key in _RERANK_SUMMARY_KEYS:
+        if key in mapping and mapping[key] is not None:
+            continue
+        if hasattr(stats, key):
+            value = getattr(stats, key)
+            if not callable(value):
+                mapping[key] = value
+                continue
+        if callable(getter) and not isinstance(stats, (list, tuple)):
+            try:
+                mapping[key] = getter(key)
+            except Exception:
+                pass
+        elif callable(getter) and isinstance(summary, dict):
+            try:
+                mapping[key] = getter(key)
+            except Exception:
+                pass
+    return mapping
+
+
 def jsonable(value: Any) -> Any:
+    summary = getattr(value, "summary", None)
+    if isinstance(summary, dict) and not isinstance(value, dict):
+        summary_payload = {str(key): jsonable(item) for key, item in summary.items()}
+        payload = dict(summary_payload)
+        payload["summary"] = dict(summary_payload)
+        if isinstance(value, (list, tuple)):
+            payload["candidates"] = [jsonable(item) for item in value]
+        return payload
+    if not isinstance(value, (dict, list, tuple, str, bytes, int, float, bool, type(None))):
+        attr_summary = {
+            key: getattr(value, key)
+            for key in _RERANK_SUMMARY_KEYS
+            if hasattr(value, key) and not callable(getattr(value, key))
+        }
+        if attr_summary:
+            return {str(key): jsonable(item) for key, item in attr_summary.items()}
     try:
         json.dumps(value)
         return value
@@ -663,24 +732,32 @@ def iter_rerank_records(stats: Any) -> list[dict[str, Any]]:
         return []
     if isinstance(stats, dict):
         records = [stats]
+        nested_summary = stats.get("summary")
+        if isinstance(nested_summary, dict):
+            records.append(nested_summary)
         for key in ("candidates", "items", "stats", "records"):
             nested = stats.get(key)
             if isinstance(nested, list):
                 records.extend(item for item in nested if isinstance(item, dict))
         return records
+    records: list[dict[str, Any]] = []
+    summary = _rerank_summary_mapping(stats)
+    if summary:
+        records.append(summary)
     if isinstance(stats, list):
-        return [item for item in stats if isinstance(item, dict)]
-    return []
+        records.extend(item for item in stats if isinstance(item, dict))
+        return records
+    return records
 
 
 def _collect_ocr_sources(records: list[dict[str, Any]], stats: Any) -> list[str]:
     sources: list[str] = []
-    if isinstance(stats, dict):
-        raw_sources = stats.get("ocr_sources")
-        if isinstance(raw_sources, (list, tuple, set)):
-            sources.extend(str(item) for item in raw_sources if item)
-        elif stats.get("ocr_source"):
-            sources.append(str(stats.get("ocr_source")))
+    summary = _rerank_summary_mapping(stats)
+    raw_sources = summary.get("ocr_sources")
+    if isinstance(raw_sources, (list, tuple, set)):
+        sources.extend(str(item) for item in raw_sources if item)
+    elif summary.get("ocr_source"):
+        sources.append(str(summary.get("ocr_source")))
     for record in records:
         source = record.get("ocr_source")
         if source:
@@ -701,23 +778,24 @@ def _collect_ocr_sources(records: list[dict[str, Any]], stats: Any) -> list[str]
 def normalize_rerank_stats(stats: Any) -> dict[str, Any]:
     """Flatten list-or-dict last_rerank_stats into the Round 6 probe fields."""
     records = iter_rerank_records(stats)
+    summary = _rerank_summary_mapping(stats)
     paligemma_loaded: bool | None = None
     clip_loaded: bool | None = None
     perturbed_count = 0
-    if isinstance(stats, dict):
-        if "paligemma_loaded" in stats:
-            paligemma_loaded = bool(stats.get("paligemma_loaded")) if stats.get("paligemma_loaded") is not None else None
-            if stats.get("paligemma_loaded") is False:
-                paligemma_loaded = False
-            elif stats.get("paligemma_loaded") is True:
-                paligemma_loaded = True
-        if "clip_loaded" in stats:
-            if stats.get("clip_loaded") is False:
-                clip_loaded = False
-            elif stats.get("clip_loaded") is True:
-                clip_loaded = True
-        if isinstance(stats.get("perturbed_count"), int):
-            perturbed_count = int(stats["perturbed_count"])
+    if "paligemma_loaded" in summary:
+        if summary.get("paligemma_loaded") is False:
+            paligemma_loaded = False
+        elif summary.get("paligemma_loaded") is True:
+            paligemma_loaded = True
+        elif summary.get("paligemma_loaded") is not None:
+            paligemma_loaded = bool(summary.get("paligemma_loaded"))
+    if "clip_loaded" in summary:
+        if summary.get("clip_loaded") is False:
+            clip_loaded = False
+        elif summary.get("clip_loaded") is True:
+            clip_loaded = True
+    if isinstance(summary.get("perturbed_count"), int):
+        perturbed_count = int(summary["perturbed_count"])
     for record in records:
         if record.get("paligemma_loaded") is False:
             paligemma_loaded = False
@@ -731,8 +809,8 @@ def normalize_rerank_stats(stats: Any) -> dict[str, Any]:
             perturbed_count += 1
     ocr_sources = _collect_ocr_sources(records, stats)
     ocr_source = None
-    if isinstance(stats, dict) and "ocr_source" in stats:
-        ocr_source = stats.get("ocr_source")
+    if "ocr_source" in summary:
+        ocr_source = summary.get("ocr_source")
     if ocr_sources:
         non_paligemma = [source for source in ocr_sources if source != "paligemma"]
         ocr_source = non_paligemma[0] if non_paligemma else "paligemma"
@@ -748,17 +826,10 @@ def normalize_rerank_stats(stats: Any) -> dict[str, Any]:
 
 def paligemma_rerank_failure_reason(stats: Any) -> str | None:
     """Return a fail-fast reason when live PaliGemma rerank did not actually run."""
-    if stats is None:
-        return None
     normalized = normalize_rerank_stats(stats)
     paligemma_loaded = normalized.get("paligemma_loaded")
     ocr_source = normalized.get("ocr_source")
-    if paligemma_loaded is False:
-        return (
-            "PaliGemma rerank is not active: paligemma_loaded=False "
-            f"ocr_source={ocr_source!r}. Aborting instead of continuing with a fallback scorer."
-        )
-    if ocr_source not in PALIGEMMA_OCR_SOURCES:
+    if paligemma_loaded is not True or ocr_source != "paligemma":
         return (
             "PaliGemma rerank is not active: "
             f"paligemma_loaded={paligemma_loaded!r} ocr_source={ocr_source!r}. "

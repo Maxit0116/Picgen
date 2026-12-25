@@ -124,6 +124,130 @@ def test_real_paligemma_rerank_stats_are_accepted():
     assert normalized["ocr_source"] == "paligemma"
 
 
+def _pipeline_rerank_stats(*, paligemma_loaded: bool, ocr_source: str, clip_loaded: bool | None = None):
+    from picgen.generate.pipeline import _RerankStats
+
+    loaded_clip = paligemma_loaded if clip_loaded is None else clip_loaded
+    return _RerankStats(
+        [
+            {
+                "candidate": 0,
+                "vectorizer": "opencv",
+                "score": 0.81,
+                "perturbed": True,
+                "ocr_clean": True,
+            }
+        ],
+        {
+            "paligemma_rerank_enabled": True,
+            "paligemma_loaded": paligemma_loaded,
+            "clip_loaded": loaded_clip,
+            "ocr_source": ocr_source,
+            "selected_candidate_index": 0,
+            "selected_perturbed": True,
+            "candidates_total": 1,
+            "candidates_clean": 1,
+            "selected_ocr_raw_chars": 0,
+            "selected_ocr_pre_chars": 0,
+            "selected_final_off": 0.81,
+            "selected_final_on": 0.77,
+        },
+    )
+
+
+def _notebook_preflight_probe(details_item: dict) -> dict:
+    """Mirror notebooks/kaggle_full_eval.ipynb first_rerank_stats + assertion."""
+    rerank = details_item.get("rerank") if isinstance(details_item.get("rerank"), dict) else {}
+    raw = details_item.get("last_rerank_stats")
+    paligemma_loaded = rerank.get("paligemma_loaded", details_item.get("paligemma_loaded"))
+    ocr_source = rerank.get("ocr_source", details_item.get("ocr_source"))
+    if paligemma_loaded is None and isinstance(raw, dict):
+        paligemma_loaded = raw.get("paligemma_loaded")
+    if ocr_source is None and isinstance(raw, dict):
+        ocr_source = raw.get("ocr_source")
+    probe = {
+        "paligemma_loaded": paligemma_loaded,
+        "ocr_source": ocr_source,
+        "ocr_sources": rerank.get("ocr_sources") or [],
+        "last_rerank_stats": raw,
+        "rerank": rerank,
+    }
+    if paligemma_loaded is not True or ocr_source != "paligemma":
+        raise RuntimeError(
+            "Pre-flight PaliGemma rerank probe failed: "
+            f"paligemma_loaded={paligemma_loaded!r} ocr_source={ocr_source!r}. "
+            "Aborting before Phase A."
+        )
+    return probe
+
+
+def test_rerank_stats_object_round_trips_through_eval_and_preflight():
+    loaded = _pipeline_rerank_stats(paligemma_loaded=True, ocr_source="paligemma")
+    normalized = run_kaggle_eval.normalize_rerank_stats(loaded)
+    assert normalized["paligemma_loaded"] is True
+    assert normalized["ocr_source"] == "paligemma"
+    assert normalized["clip_loaded"] is True
+    assert normalized["perturbed_count"] >= 1
+    assert "paligemma" in (normalized["ocr_sources"] or [])
+
+    serialized = run_kaggle_eval.jsonable(loaded)
+    assert isinstance(serialized, dict)
+    assert serialized["paligemma_loaded"] is True
+    assert serialized["ocr_source"] == "paligemma"
+    assert serialized["selected_candidate_index"] == 0
+    assert serialized["selected_perturbed"] is True
+    assert isinstance(serialized.get("summary"), dict)
+    assert serialized["summary"]["paligemma_loaded"] is True
+    assert serialized["candidates"][0]["candidate"] == 0
+    round_tripped = json.loads(json.dumps(serialized))
+    restored = run_kaggle_eval.normalize_rerank_stats(round_tripped)
+    assert restored["paligemma_loaded"] is True
+    assert restored["ocr_source"] == "paligemma"
+
+    accepted = run_kaggle_eval.assert_real_paligemma_rerank(loaded)
+    assert accepted["paligemma_loaded"] is True
+    details_item = {
+        "id": "p0",
+        "last_rerank_stats": serialized,
+        "rerank": {key: value for key, value in normalized.items() if key != "raw"},
+    }
+    probe = _notebook_preflight_probe(details_item)
+    assert probe["paligemma_loaded"] is True
+    assert probe["ocr_source"] == "paligemma"
+
+    fallback = _pipeline_rerank_stats(paligemma_loaded=False, ocr_source="heuristic")
+    fallback_normalized = run_kaggle_eval.normalize_rerank_stats(fallback)
+    assert fallback_normalized["paligemma_loaded"] is False
+    assert fallback_normalized["ocr_source"] == "heuristic"
+    fallback_serialized = run_kaggle_eval.jsonable(fallback)
+    assert fallback_serialized["paligemma_loaded"] is False
+    assert fallback_serialized["ocr_source"] == "heuristic"
+    assert fallback_serialized["candidates"][0]["perturbed"] is True
+    with pytest.raises(RuntimeError, match="PaliGemma rerank is not active"):
+        run_kaggle_eval.assert_real_paligemma_rerank(fallback)
+    with pytest.raises(RuntimeError, match="Pre-flight PaliGemma rerank probe failed"):
+        _notebook_preflight_probe(
+            {
+                "id": "p0",
+                "last_rerank_stats": fallback_serialized,
+                "rerank": {key: value for key, value in fallback_normalized.items() if key != "raw"},
+            }
+        )
+
+
+def test_fail_fast_when_paligemma_fields_are_missing_or_none():
+    with pytest.raises(RuntimeError, match="paligemma_loaded=None"):
+        run_kaggle_eval.assert_real_paligemma_rerank(None)
+    with pytest.raises(RuntimeError, match="paligemma_loaded=None"):
+        run_kaggle_eval.assert_real_paligemma_rerank({"ocr_source": None})
+    with pytest.raises(RuntimeError, match="ocr_source=None"):
+        run_kaggle_eval.assert_real_paligemma_rerank({"paligemma_loaded": True})
+    with pytest.raises(RuntimeError, match="ocr_source='heuristic'"):
+        run_kaggle_eval.assert_real_paligemma_rerank(
+            _pipeline_rerank_stats(paligemma_loaded=True, ocr_source="heuristic")
+        )
+
+
 def test_generate_system_svg_persists_rerank_stats_and_fails_fast(tmp_path: Path, monkeypatch):
     captured = {}
 
