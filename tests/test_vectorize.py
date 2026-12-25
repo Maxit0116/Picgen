@@ -1,8 +1,9 @@
+import io
 import re
 import time
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
 from picgen.svg.constraints import SVGConstraints
 from picgen.svg.render import svg_to_png
@@ -76,6 +77,8 @@ _BEIGE = (245, 245, 220)
 _GREY = (128, 128, 128)
 _AZURE = (0, 127, 255)
 _TAN = (210, 180, 140)
+_SILVER = (192, 192, 192)  # #c0c0c0
+_MAGENTA = (255, 0, 255)
 _FILL_RE = re.compile(r'fill="(#[0-9a-fA-F]{3,6})"')
 
 
@@ -99,6 +102,28 @@ def _svg_fill_rgbs(svg: str) -> list[tuple[int, int, int]]:
     return [_hex_to_rgb(value) for value in _FILL_RE.findall(svg)]
 
 
+def _distinct_svg_fills(svg: str) -> list[tuple[int, int, int]]:
+    unique: list[tuple[int, int, int]] = []
+    seen: set[tuple[int, int, int]] = set()
+    for color in _svg_fill_rgbs(svg):
+        if color in seen:
+            continue
+        seen.add(color)
+        unique.append(color)
+    return unique
+
+
+def _simulate_scoring_preprocess(image: Image.Image) -> Image.Image:
+    """Approximate competition JPEG + median/blur preprocessing."""
+    buffer = io.BytesIO()
+    image.convert("RGB").save(buffer, format="JPEG", quality=85)
+    buffer.seek(0)
+    with Image.open(buffer) as decoded:
+        jpeg = decoded.convert("RGB")
+    filtered = jpeg.filter(ImageFilter.MedianFilter(size=5))
+    return filtered.filter(ImageFilter.GaussianBlur(radius=1.0))
+
+
 def _named_color_scene() -> Image.Image:
     image = Image.new("RGB", (384, 384), _BEIGE)
     draw = ImageDraw.Draw(image)
@@ -109,6 +134,27 @@ def _named_color_scene() -> Image.Image:
     draw.ellipse((246, 246, 326, 326), fill=_BEIGE)
     draw.rectangle((168, 168, 214, 214), fill=_GREY)
     draw.rectangle((18, 182, 78, 214), fill=_TAN)
+    return image
+
+
+def _khaki_azure_crescent_scene() -> Image.Image:
+    image = Image.new("RGB", (384, 384), _BEIGE)
+    draw = ImageDraw.Draw(image)
+    draw.polygon([(36, 40), (168, 48), (92, 176)], fill=_KHAKI)
+    draw.polygon([(208, 36), (348, 88), (246, 184)], fill=_KHAKI)
+    draw.polygon([(48, 220), (176, 208), (118, 352)], fill=_KHAKI)
+    draw.pieslice((206, 214, 362, 370), 200, 40, fill=_AZURE)
+    draw.pieslice((236, 242, 338, 344), 200, 40, fill=_BEIGE)
+    return image
+
+
+def _magenta_silver_scene() -> Image.Image:
+    image = Image.new("RGB", (384, 384), (36, 36, 44))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((42, 64, 342, 320), fill=_SILVER)
+    draw.polygon([(78, 96), (188, 84), (154, 206)], fill=_MAGENTA)
+    draw.polygon([(206, 118), (322, 146), (252, 258)], fill=_MAGENTA)
+    draw.polygon([(96, 228), (206, 210), (164, 304)], fill=_MAGENTA)
     return image
 
 
@@ -197,3 +243,66 @@ def test_noisy_khaki_triangles_keep_named_fill_after_budget_refine():
     khaki_pixel = tuple(int(v) for v in rendered[90, 90])
     assert _color_distance(khaki_pixel, _KHAKI) <= 24.0
     assert _color_distance(khaki_pixel, _BEIGE) > 24.0
+
+
+def test_khaki_azure_scene_keeps_compact_fills_after_preprocess():
+    image = _khaki_azure_crescent_scene()
+    svg = image_to_svg(image)
+    SVGConstraints().validate_svg(svg)
+    encoded = svg.encode("utf-8")
+    assert len(encoded) <= 10000
+    fills = _distinct_svg_fills(svg)
+    assert 1 <= len(fills) <= 10
+    assert _nearest_distance(_KHAKI, fills) <= 8.0
+    assert _nearest_distance(_AZURE, fills) <= 8.0
+
+    rendered = svg_to_png(svg)
+    processed = np.asarray(_simulate_scoring_preprocess(rendered), dtype=np.int16)
+    khaki_pixel = tuple(int(v) for v in processed[90, 90])
+    azure_pixel = tuple(int(v) for v in processed[221, 295])
+    beige_pixel = tuple(int(v) for v in processed[12, 12])
+    assert _color_distance(khaki_pixel, _KHAKI) <= 28.0
+    assert _color_distance(khaki_pixel, _BEIGE) > 24.0
+    assert _color_distance(azure_pixel, _AZURE) <= 36.0
+    assert _color_distance(beige_pixel, _BEIGE) <= 24.0
+    assert int(processed[221, 295, 2]) > int(processed[221, 295, 0]) + 40
+
+
+def test_magenta_silver_scene_keeps_compact_fills_after_preprocess():
+    image = _magenta_silver_scene()
+    svg = image_to_svg(image)
+    SVGConstraints().validate_svg(svg)
+    encoded = svg.encode("utf-8")
+    assert len(encoded) <= 10000
+    fills = _distinct_svg_fills(svg)
+    assert 1 <= len(fills) <= 10
+    assert _nearest_distance(_SILVER, fills) <= 8.0
+    assert _nearest_distance(_MAGENTA, fills) <= 8.0
+
+    rendered = svg_to_png(svg)
+    processed = np.asarray(_simulate_scoring_preprocess(rendered), dtype=np.int16)
+    silver_pixel = tuple(int(v) for v in processed[200, 180])
+    magenta_pixel = tuple(int(v) for v in processed[130, 120])
+    assert _color_distance(silver_pixel, _SILVER) <= 28.0
+    assert _color_distance(magenta_pixel, _MAGENTA) <= 28.0
+    assert abs(int(silver_pixel[0]) - int(silver_pixel[1])) <= 18
+    assert abs(int(silver_pixel[1]) - int(silver_pixel[2])) <= 18
+    assert int(silver_pixel[0]) >= 150
+
+
+def test_named_color_epsilon_perturbations_stay_fast_and_compact():
+    khaki_scene = _khaki_azure_crescent_scene()
+    silver_scene = _magenta_silver_scene()
+    started = time.perf_counter()
+    khaki_svg = image_to_svg(khaki_scene, epsilon_ratio=0.011)
+    silver_svg = image_to_svg(silver_scene, n_colors=8, epsilon_ratio=0.011)
+    elapsed = time.perf_counter() - started
+    assert elapsed < 1.5
+    for svg, named in ((khaki_svg, _KHAKI), (silver_svg, _SILVER)):
+        SVGConstraints().validate_svg(svg)
+        assert len(svg.encode("utf-8")) <= 10000
+        fills = _distinct_svg_fills(svg)
+        assert len(fills) <= 10
+        assert _nearest_distance(named, fills) <= 12.0
+    assert image_to_svg(khaki_scene, epsilon_ratio=0.011) == khaki_svg
+    assert image_to_svg(silver_scene, n_colors=8, epsilon_ratio=0.011) == silver_svg
