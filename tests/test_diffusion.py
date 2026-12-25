@@ -25,9 +25,11 @@ def test_prompt_builder_includes_description_and_vector_style():
     assert "flat vector illustration" in lowered
     assert "solid fills" in lowered
     assert "hard edges" in lowered
-    assert "no text" in lowered
-    assert "no watermark" in lowered
+    assert "unmarked clean surfaces" in lowered
+    assert "blank corners" in lowered
     assert "no people" in lowered
+    assert "watermark" not in lowered
+    assert "no text" not in lowered
 
     negative = build_negative_prompt().lower()
     assert negative == NEGATIVE_PROMPT.lower()

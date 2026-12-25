@@ -179,6 +179,12 @@ class _HybridLLMSVGAdapter:
         if not should_route_to_llm_svg(description, category):
             return diffusion_svg
 
+        llm_backend = self._llm_backend(category)
+        if not getattr(llm_backend, "available", False):
+            self._owner.last_hybrid["reason"] = "llm_unavailable"
+            LOGGER.info("hybrid_llm_svg skipped: local LLM backend did not load")
+            return diffusion_svg
+
         llm_svg = self._generate_llm_candidate(description, questions, category)
         diffusion_score = self._score_candidate(diffusion_svg, description, questions, "diffusion")
         llm_score = self._score_candidate(llm_svg, description, questions, "llm_svg")
@@ -268,13 +274,25 @@ class _HybridLLMSVGAdapter:
             metrics = self._score_item(svg, description, questions, source)
         aesthetic_weight = getattr(inner, "aesthetic_weight", self._owner.aesthetic_weight)
         alignment_weight = getattr(inner, "alignment_weight", self._owner.alignment_weight)
-        return float(
+        from picgen.generate.pipeline import conservative_view_score
+        from picgen.generate.text_risk import apply_text_risk_penalty, estimate_generation_text_risk
+
+        score = float(
             combine_rerank_score(
                 metrics,
                 aesthetic_weight=aesthetic_weight,
                 alignment_weight=alignment_weight,
             )
         )
+        if self._owner.preprocess_aware_rerank:
+            score = conservative_view_score(metrics, score)
+        risk = estimate_generation_text_risk(
+            None,
+            description=description,
+            weights_dir=self._owner.weights_dir,
+            svg=svg,
+        )
+        return float(apply_text_risk_penalty(score, float(risk.get("risk") or 0.0)))
 
     def _score_item(
         self,

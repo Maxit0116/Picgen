@@ -67,6 +67,10 @@ def test_hybrid_llm_svg_skips_llm_when_weights_are_absent(monkeypatch):
 def test_hybrid_llm_svg_routes_when_local_weights_exist(monkeypatch):
     monkeypatch.setattr("picgen.generate.pipeline.DiffusionSvgBackend", RecordingDiffusionBackend)
     monkeypatch.setattr("picgen.model.llm_svg_available", lambda weights_dir=None: True)
+    def _available_llm(self, *args, **kwargs):
+        self.available = True
+
+    monkeypatch.setattr("picgen.generate.llm_svg.LLMSVGBackend.__init__", _available_llm)
     monkeypatch.setattr(
         "picgen.generate.llm_svg.LLMSVGBackend.generate",
         lambda self, description, questions=None: HIGH_SVG,
