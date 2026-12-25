@@ -553,18 +553,17 @@ def test_diffusion_source_uses_explicit_fp32_vae_instead_of_upcast():
 def test_fashion_and_abstract_prompts_include_aesthetic_guidance():
     fashion = build_prompt("gray wool coat with a faux fur collar").lower()
     assert "isolated garment only" in fashion
-    assert "clean centered garment or accessory illustration" in fashion
-    assert "vibrant cohesive colors" in fashion
-    assert "crisp bold silhouette" in fashion
-    assert "uncluttered studio background" in fashion
-    assert "high figure-ground contrast" in fashion
+    assert "product shot" in fashion
+    assert "empty background" in fashion
+    assert "centered clothing item" in fashion
+    assert len(fashion.split()) <= 55
 
     abstract = build_prompt("crimson rectangles forming a chaotic grid").lower()
     assert "geometric abstract composition" in abstract
-    assert "bold balanced geometric composition" in abstract
-    assert "harmonious color palette" in abstract
-    assert "clean layered shapes" in abstract
-    assert "gallery-grade graphic design" in abstract
+    assert "bold flat color blocks" in abstract
+    assert "no scenery, shapes only" in abstract
+    assert "balanced negative space" in abstract
+    assert len(abstract.split()) <= 55
 
     landscapes = build_prompt("a purple forest at dusk").lower()
     assert "wide establishing landscape" in landscapes
@@ -608,10 +607,11 @@ def test_existing_category_needles_remain_backward_compatible():
         prompt = build_prompt(description).lower()
         assert description in prompt or description.lower() in prompt
         assert needle in prompt
-        assert "unmarked clean surfaces" in prompt
-        assert "blank corners" in prompt
-        assert "watermark" not in prompt
-        assert "no text" not in prompt
+        assert "no text" in prompt
+        assert "no watermark" in prompt
+        assert "unmarked clean surfaces" not in prompt
+        assert "accurate depiction of" not in prompt
+        assert len(prompt.split()) <= 55
 
 
 def test_stub_backend_does_not_import_network_download_helpers():

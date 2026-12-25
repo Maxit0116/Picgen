@@ -178,11 +178,26 @@ def estimate_generation_text_risk(
     return report
 
 
-def apply_text_risk_penalty(score: float, risk: float, *, strength: float = 0.92) -> float:
-    """Downrank a candidate as watermark risk rises. Zero risk leaves the score unchanged."""
+DEFAULT_TEXT_RISK_PENALTY_STRENGTH = 0.35
+
+
+def apply_text_risk_penalty(
+    score: float,
+    risk: float,
+    *,
+    strength: float = DEFAULT_TEXT_RISK_PENALTY_STRENGTH,
+) -> float:
+    """Downrank a candidate as watermark risk rises. Zero risk leaves the score unchanged.
+
+    Callers opt in by invoking this helper. Strength 0 leaves the score unchanged.
+    The default mix is intentionally mild so noisy CLIP/heuristic risk cannot
+    slash a clean candidate the way an unconditional 0.92 hammer would.
+    """
     value = float(score)
     hazard = _clip01(risk)
     if hazard <= 0.0:
         return value
     mix = max(0.0, min(1.0, float(strength)))
+    if mix <= 0.0:
+        return value
     return float(value * ((1.0 - mix) + mix * (1.0 - hazard)))
