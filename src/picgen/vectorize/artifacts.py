@@ -443,7 +443,7 @@ def estimate_text_artifact_risk_image(image: ImageLike) -> float:
     return _clamp01(0.70 * max(scores) + 0.30 * (sum(scores) / len(scores)))
 
 
-def _letter_boxes(rgb: np.ndarray) -> list[dict[str, float]]:
+def _letter_boxes(rgb: np.ndarray, *, aggressive: bool = False) -> list[dict[str, float]]:
     """Collect high-contrast, letter-sized stroke blobs from a raster."""
     import cv2
 
@@ -451,12 +451,14 @@ def _letter_boxes(rgb: np.ndarray) -> list[dict[str, float]]:
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
     height, width = gray.shape
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
+    hat_threshold = 8 if aggressive else 18
+    std_floor = 6.0 if aggressive else 12.0
     boxes: list[dict[str, float]] = []
     for hat in (
         cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel),
         cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel),
     ):
-        _unused, thresh = cv2.threshold(hat, 18, 255, cv2.THRESH_BINARY)
+        _unused, thresh = cv2.threshold(hat, hat_threshold, 255, cv2.THRESH_BINARY)
         thresh = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, np.ones((2, 2), np.uint8))
         count, labels, stats, centroids = cv2.connectedComponentsWithStats(thresh, 8)
         for index in range(1, count):
@@ -465,14 +467,16 @@ def _letter_boxes(rgb: np.ndarray) -> list[dict[str, float]]:
                 continue
             if box_w < 3 or box_w > int(width * 0.18):
                 continue
-            if x <= 0 or y <= 0 or x + box_w >= width - 1 or y + box_h >= height - 1:
+            if not aggressive and (
+                x <= 0 or y <= 0 or x + box_w >= width - 1 or y + box_h >= height - 1
+            ):
                 continue
             aspect = box_w / max(box_h, 1)
             fill = area / float(max(1, box_w * box_h))
             if aspect < 0.12 or aspect > 1.7 or fill < 0.12 or fill > 0.92:
                 continue
             patch = gray[y : y + box_h, x : x + box_w]
-            if patch.size == 0 or float(patch.std()) < 12.0:
+            if patch.size == 0 or float(patch.std()) < std_floor:
                 continue
             mask = labels[y : y + box_h, x : x + box_w] == index
             sat = hsv[y : y + box_h, x : x + box_w, 1]
@@ -586,13 +590,13 @@ def _isolated_text_glyphs(
     return isolated
 
 
-def detect_text_overlay_mask(image: ImageLike) -> np.ndarray:
+def detect_text_overlay_mask(image: ImageLike, *, aggressive: bool = False) -> np.ndarray:
     """Return a uint8 mask of watermark-like or glyph-like overlay regions."""
     rgb = _as_rgb_array(image)
     mask = np.zeros(rgb.shape[:2], dtype=np.uint8)
     if rgb.size == 0:
         return mask
-    boxes = _letter_boxes(rgb)
+    boxes = _letter_boxes(rgb, aggressive=aggressive)
     if not boxes:
         return mask
     claimed: set[int] = set()
@@ -616,17 +620,22 @@ def detect_text_overlay_mask(image: ImageLike) -> np.ndarray:
     return mask
 
 
-def suppress_text_overlays(image: ImageLike) -> np.ndarray:
-    """Inpaint watermark and glyph overlays so they do not survive vectorization."""
+def suppress_text_overlays(image: ImageLike, *, aggressive: bool = False) -> np.ndarray:
+    """Inpaint watermark and glyph overlays so they do not survive vectorization.
+
+    The default detector stays conservative so clean rasters are unchanged.
+    ``aggressive=True`` is reserved for OCR recovery after a candidate is
+    already known to contain watermark-like text.
+    """
     import cv2
 
     rgb = _as_rgb_array(image)
-    mask = detect_text_overlay_mask(rgb)
+    mask = detect_text_overlay_mask(rgb, aggressive=aggressive)
     if int(mask.max()) == 0:
         return rgb
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    dilated = cv2.dilate(mask, kernel, iterations=1)
-    return cv2.inpaint(rgb, dilated, 3, cv2.INPAINT_TELEA)
+    dilated = cv2.dilate(mask, kernel, iterations=2 if aggressive else 1)
+    return cv2.inpaint(rgb, dilated, 5 if aggressive else 3, cv2.INPAINT_TELEA)
 
 
 def dark_fragment_risk(polygons: Iterable[object], canvas_size: int) -> float:

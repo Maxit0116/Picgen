@@ -100,9 +100,9 @@ def test_kaggle_full_eval_notebook_includes_round0_sd_turbo_baseline():
     configs = _phase_a_configs()
     names = [cfg["name"] for cfg in configs]
     assert names == [
-        "sd-turbo-r7-c2-pg",
-        "sd-turbo-r7-c4-pg",
-        "sd-turbo-r7-c6-pg",
+        "sd-turbo-r8-c2-pg",
+        "sd-turbo-r8-c4-pg",
+        "sd-turbo-r8-c6-pg",
     ]
 
     baseline = configs[0]
@@ -116,8 +116,8 @@ def test_kaggle_full_eval_notebook_includes_round0_sd_turbo_baseline():
     assert "--preprocess-aware-rerank" not in flags
 
     text = _notebook_text()
-    assert "sd-turbo-r7-c2-pg" in text
-    assert "Round 7" in text
+    assert "sd-turbo-r8-c2-pg" in text
+    assert "Round 8" in text
     assert "--require-real-scores" in text
     assert 'WEIGHTS_DIR = Path("/tmp/weights")' in text
     assert "ensure_kaggle_paligemma" in text
@@ -128,21 +128,21 @@ def test_kaggle_full_eval_notebook_round4_phase_a_matrix_is_clean_ablation():
     configs = _phase_a_configs()
     by_name = {cfg["name"]: cfg for cfg in configs}
     assert list(by_name) == [
-        "sd-turbo-r7-c2-pg",
-        "sd-turbo-r7-c4-pg",
-        "sd-turbo-r7-c6-pg",
+        "sd-turbo-r8-c2-pg",
+        "sd-turbo-r8-c4-pg",
+        "sd-turbo-r8-c6-pg",
     ]
 
     expected = {
-        "sd-turbo-r7-c2-pg": {
+        "sd-turbo-r8-c2-pg": {
             "system": "sd-turbo",
             "candidates": 2,
         },
-        "sd-turbo-r7-c4-pg": {
+        "sd-turbo-r8-c4-pg": {
             "system": "sd-turbo",
             "candidates": 4,
         },
-        "sd-turbo-r7-c6-pg": {
+        "sd-turbo-r8-c6-pg": {
             "system": "sd-turbo",
             "candidates": 6,
         },

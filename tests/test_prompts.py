@@ -83,6 +83,10 @@ def test_official_and_holdout_prompts_stay_within_clip_word_budget():
         if routed in {"landscapes", "abstract"}:
             assert FASHION_ISOLATION_HINT not in lowered
             assert "isolated garment only" not in lowered
+        if routed == "landscapes":
+            assert "vivid color contrast" not in lowered
+        if routed == "abstract":
+            assert "centered motif" not in lowered
 
 
 def test_fashion_prompts_restore_round0_double_isolation_emphasis():
@@ -144,15 +148,15 @@ def test_landscape_and_abstract_prompts_match_round0_concise_form():
     assert landscape == (
         "a purple forest at dusk, "
         f"{STYLE_SUFFIX}, wide establishing landscape, clear horizon and layered depth, "
-        "simple sky and ground planes, natural limited palette, vivid color contrast"
+        "simple sky and ground planes, natural limited palette"
     )
     assert abstract == (
         "crimson rectangles forming a chaotic grid, "
         f"{STYLE_SUFFIX}, geometric abstract composition, bold flat color blocks, "
-        "no scenery, shapes only, balanced negative space, centered motif"
+        "no scenery, shapes only, balanced negative space"
     )
-    assert "vivid color contrast" in landscape
-    assert "centered motif" in abstract
+    assert "vivid color contrast" not in landscape
+    assert "centered motif" not in abstract
     assert "wide empty landscape, open horizon" in snowy
     assert len(landscape.split()) <= PROMPT_WORD_BUDGET
     assert len(abstract.split()) <= PROMPT_WORD_BUDGET

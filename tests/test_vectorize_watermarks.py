@@ -116,6 +116,24 @@ def test_suppress_text_overlays_is_noop_on_clean_raster():
     clean = _photo_like()
     cleaned = suppress_text_overlays(clean)
     np.testing.assert_array_equal(cleaned, np.asarray(clean))
+    aggressive = suppress_text_overlays(clean, aggressive=True)
+    np.testing.assert_array_equal(aggressive, np.asarray(clean))
+
+
+def test_aggressive_overlay_suppression_catches_faint_handle_and_skips_clean_scenes():
+    dunes = Image.new("RGB", (384, 384), (64, 196, 210))
+    pixels = np.asarray(dunes).copy()
+    yy, xx = np.mgrid[0:384, 0:384]
+    sand = yy > 180 + 20 * np.sin(xx / 40.0)
+    pixels[sand] = (214, 176, 92)
+    base = Image.fromarray(pixels)
+    faint = _overlay_text(base, "@art_of_desert", (200, 200, 200), (18, 342), 20, 160)
+    assert int(detect_text_overlay_mask(faint).max()) == 0
+    assert int(detect_text_overlay_mask(faint, aggressive=True).max()) == 255
+    cleaned = suppress_text_overlays(faint, aggressive=True)
+    assert not np.array_equal(cleaned, np.asarray(faint))
+    assert int(detect_text_overlay_mask(_crescent_row(), aggressive=True).max()) == 0
+    assert int(detect_text_overlay_mask(_abstract_scene(), aggressive=True).max()) == 0
 
 
 def test_default_vectorize_does_not_inpaint_overlays(monkeypatch):
