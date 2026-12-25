@@ -44,6 +44,7 @@ _DIFFUSION_BACKEND_KEYS = {
     "early_stop_score",
     "time_budget_seconds",
     "paligemma_rerank",
+    "require_paligemma_rerank",
     "resolution",
     "steps",
     "guidance_scale",
@@ -447,6 +448,8 @@ class Model:
         if self.early_stop_score is not None:
             kwargs["early_stop_score"] = self.early_stop_score
         kwargs["paligemma_rerank"] = bool(self.paligemma_rerank)
+        if "require_paligemma_rerank" in self.backend_kwargs:
+            kwargs["require_paligemma_rerank"] = bool(self.backend_kwargs["require_paligemma_rerank"])
         return kwargs
 
     def _load_backend(self, backend: str):
