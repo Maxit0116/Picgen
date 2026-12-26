@@ -15,6 +15,7 @@ from pathlib import Path
 
 from picgen.eval.score import score_item
 from picgen.generate.diffusion import DiffusionBackend
+from picgen.generate.prompts import classify_category
 from picgen.generate.text_risk import (
     DEFAULT_TEXT_RISK_PENALTY_STRENGTH,
     apply_text_risk_penalty,
@@ -66,10 +67,22 @@ VECTORIZE_AESTHETIC_PROFILES: tuple[dict[str, Any], ...] = (
     {"n_colors": 8, "epsilon_ratio": 0.0048, "smooth": True},
     {"n_colors": 10, "epsilon_ratio": 0.008},
 )
+# Abstract winners stay on compact masses. Round 9 dense 8–10 color traces
+# filled b679e3 to 9965 bytes and dropped official aesthetic.
+VECTORIZE_ABSTRACT_PROFILES: tuple[dict[str, Any], ...] = (
+    {"n_colors": 6, "epsilon_ratio": 0.011, "compact_masses": True},
+    {"n_colors": 6, "epsilon_ratio": 0.008, "min_area": 80.0, "compact_masses": True},
+    {"n_colors": 5, "epsilon_ratio": 0.011, "compact_masses": True},
+    {"n_colors": 6, "epsilon_ratio": 0.008, "smooth": True, "compact_masses": True},
+)
 AESTHETIC_REFINEMENT_MAX_PROFILES = 4
 AESTHETIC_REFINEMENT_MAX_SECONDS = 25.0
 AESTHETIC_REFINEMENT_RUNNER_UP_MARGIN = 0.012
 AESTHETIC_REFINEMENT_MAX_BYTES = 10000
+AESTHETIC_REFINEMENT_MAX_DROP = 0.004
+ABSTRACT_AESTHETIC_GAP = 0.018
+ABSTRACT_FINAL_SLACK = 0.08
+ABSTRACT_FINAL_FLOOR = 0.66
 _WATERMARK_OCR_RE = re.compile(
     r"(@[\w.]+|https?://|www\.|\.com\b|instagram|shutterstock|getty|unsplash|art_of_)",
     re.IGNORECASE,
@@ -230,6 +243,70 @@ def official_mean_final(
     if final_off is None or final_on is None:
         return None
     return float(0.5 * final_off + 0.5 * final_on)
+
+
+def candidate_view_aesthetic(item: dict[str, Any]) -> float:
+    """Mean official-view aesthetic, falling back to blended metrics."""
+    raw = item.get("raw_view") or {}
+    preprocessed = item.get("preprocessed_view") or {}
+    raw_aes = raw.get("aesthetic")
+    prep_aes = preprocessed.get("aesthetic")
+    if raw_aes is not None and prep_aes is not None:
+        return float(0.5 * float(raw_aes) + 0.5 * float(prep_aes))
+    metrics = item.get("metrics") if isinstance(item.get("metrics"), dict) else item
+    if isinstance(metrics, dict) and metrics.get("aesthetic") is not None:
+        return float(metrics["aesthetic"])
+    if raw_aes is not None:
+        return float(raw_aes)
+    if prep_aes is not None:
+        return float(prep_aes)
+    return 0.0
+
+
+def recover_abstract_aesthetic_winner(
+    evaluated: list[dict[str, Any]],
+    winner: dict[str, Any],
+    description: str,
+) -> dict[str, Any]:
+    """Keep a prettier OCR-clean abstract candidate when VQA-only ranking collapses aesthetic.
+
+    Round 9 ranked Stage 2 by official OFF/ON finals. On b679e3 that kept
+    candidate 7 plus a dense refinement (aesthetic ~0.44) over a cleaner
+    candidate near 0.51. Abstract recovery switches only when another
+    OCR-clean SVG is clearly prettier and its official mean final stays
+    within a slack of the VQA winner and above a floor.
+    """
+    if classify_category(description) != "abstract":
+        return winner
+    if not winner.get("ocr_clean"):
+        return winner
+    winner_aes = candidate_view_aesthetic(winner)
+    winner_final = official_mean_final(winner.get("raw_view"), winner.get("preprocessed_view"))
+    if winner_final is None:
+        winner_final = float(winner.get("score") or 0.0)
+    floor = max(ABSTRACT_FINAL_FLOOR, float(winner_final) - ABSTRACT_FINAL_SLACK)
+    eligible: list[dict[str, Any]] = []
+    for item in evaluated:
+        if not item.get("ocr_clean"):
+            continue
+        final = official_mean_final(item.get("raw_view"), item.get("preprocessed_view"))
+        if final is None:
+            final = float(item.get("score") or 0.0)
+        if candidate_view_aesthetic(item) + 1e-9 < winner_aes + ABSTRACT_AESTHETIC_GAP:
+            continue
+        if float(final) + 1e-9 < floor:
+            continue
+        eligible.append(item)
+    if not eligible:
+        return winner
+    return max(
+        eligible,
+        key=lambda item: (
+            candidate_view_aesthetic(item),
+            official_mean_final(item.get("raw_view"), item.get("preprocessed_view")) or 0.0,
+            paligemma_selection_key(item),
+        ),
+    )
 
 
 def paligemma_selection_key(item: dict[str, Any]) -> tuple[int, float, float, float, float]:
@@ -655,7 +732,7 @@ class DiffusionSvgBackend:
                 guard_report.get("needs_resample"),
             )
 
-        svg = ensure_valid_svg(self._vectorize(working_image, vectorizer))
+        svg = ensure_valid_svg(self._vectorize(working_image, vectorizer, description=description))
         metric_stats: dict[str, Any] | None = None
         if self.metric_opt.enabled:
             # Raster enhancement already ran before vectorize; keep SVG cleanup
@@ -848,6 +925,7 @@ class DiffusionSvgBackend:
                 )
             if evaluated:
                 winner = max(evaluated, key=paligemma_selection_key)
+                winner = recover_abstract_aesthetic_winner(evaluated, winner, description)
                 if not winner.get("ocr_clean"):
                     recovered = self._recover_ocr_clean_candidates(
                         winner,
@@ -858,6 +936,7 @@ class DiffusionSvgBackend:
                     if recovered:
                         evaluated.extend(recovered)
                         winner = max(evaluated, key=paligemma_selection_key)
+                        winner = recover_abstract_aesthetic_winner(evaluated, winner, description)
         finally:
             self._restore_diffusion_after_scoring()
 
@@ -879,6 +958,7 @@ class DiffusionSvgBackend:
                     evaluated.extend(extra_evaluated)
                     if extra_evaluated:
                         winner = max(evaluated, key=paligemma_selection_key)
+                        winner = recover_abstract_aesthetic_winner(evaluated, winner, description)
                     if winner is not None and not winner.get("ocr_clean"):
                         recovered = self._recover_ocr_clean_candidates(
                             winner,
@@ -889,6 +969,7 @@ class DiffusionSvgBackend:
                         if recovered:
                             evaluated.extend(recovered)
                             winner = max(evaluated, key=paligemma_selection_key)
+                            winner = recover_abstract_aesthetic_winner(evaluated, winner, description)
                 finally:
                     self._restore_diffusion_after_scoring()
 
@@ -910,6 +991,8 @@ class DiffusionSvgBackend:
 
         if winner is None:
             winner = max(evaluated, key=paligemma_selection_key)
+            winner = recover_abstract_aesthetic_winner(evaluated, winner, description)
+        stage2_svg = str(winner.get("svg") or "")
         winner, refinement_tried, refinement_kept = self._refine_stage2_winner(
             winner,
             evaluated,
@@ -917,6 +1000,16 @@ class DiffusionSvgBackend:
             questions,
             started=started,
         )
+        refined_svg = str(winner.get("svg") or "")
+        pool = list(evaluated)
+        if all(item is not winner for item in pool):
+            pool.append(winner)
+        winner = recover_abstract_aesthetic_winner(pool, winner, description)
+        if str(winner.get("svg") or "") != refined_svg:
+            refinement_kept = False
+        elif str(winner.get("svg") or "") == stage2_svg:
+            refinement_kept = False
+        self.last_rerank_summary["refinement_kept"] = bool(refinement_kept)
         svg = str(winner["svg"])
         LOGGER.info(
             "selected paligemma candidate=%s score=%.4f ocr_clean=%s perturbed=%s refined=%s",
@@ -961,7 +1054,9 @@ class DiffusionSvgBackend:
                 break
             working_image, guard_report = self._prepare_working_image(index, image)
             for vectorizer in self._active_vectorizers():
-                svg = ensure_valid_svg(self._vectorize(working_image, vectorizer))
+                svg = ensure_valid_svg(
+                    self._vectorize(working_image, vectorizer, description=description)
+                )
                 svg = self._maybe_metric_opt_svg(index, svg, working_image, description, vectorizer)
                 stage1_metrics = self._stage1_clip_score(svg, description, questions, index, vectorizer)
                 stage1_score = combine_rerank_score(
@@ -1028,7 +1123,9 @@ class DiffusionSvgBackend:
                 break
             working_image, guard_report = self._prepare_working_image(offset, image)
             for vectorizer in self._active_vectorizers():
-                svg = ensure_valid_svg(self._vectorize(working_image, vectorizer))
+                svg = ensure_valid_svg(
+                    self._vectorize(working_image, vectorizer, description=description)
+                )
                 svg = self._maybe_metric_opt_svg(offset, svg, working_image, description, vectorizer)
                 stage1_metrics = self._stage1_clip_score(
                     svg, description, questions, offset, vectorizer
@@ -1398,7 +1495,10 @@ class DiffusionSvgBackend:
             return extras
         LOGGER.info("all Stage 2 candidates triggered PaliGemma OCR; trying vectorize perturbations")
         for params in VECTORIZE_OCR_PERTURBATIONS:
-            perturbed_svg = self._vectorize_perturbed(image, params)
+            perturb_params = dict(params)
+            if classify_category(description) == "abstract":
+                perturb_params["compact_masses"] = True
+            perturbed_svg = self._vectorize_perturbed(image, perturb_params)
             if not perturbed_svg:
                 continue
             perturbed_svg = ensure_valid_svg(perturbed_svg)
@@ -1445,7 +1545,12 @@ class DiffusionSvgBackend:
                 except Exception:
                     LOGGER.debug("overlay suppression failed", exc_info=True)
                     continue
-                suppressed_svg = self._vectorize(cleaned, "opencv", suppress_overlays=False)
+                suppressed_svg = self._vectorize(
+                    cleaned,
+                    "opencv",
+                    suppress_overlays=False,
+                    description=description,
+                )
                 if not suppressed_svg:
                     continue
                 suppressed_svg = ensure_valid_svg(suppressed_svg)
@@ -1490,6 +1595,10 @@ class DiffusionSvgBackend:
         if not refined.get("ocr_clean"):
             return False
         if not self._svg_within_hard_budget(svg):
+            return False
+        winner_aes = candidate_view_aesthetic(winner)
+        refined_aes = candidate_view_aesthetic(refined)
+        if refined_aes + AESTHETIC_REFINEMENT_MAX_DROP < winner_aes:
             return False
         return paligemma_selection_key(refined) > paligemma_selection_key(winner)
 
@@ -1559,12 +1668,17 @@ class DiffusionSvgBackend:
         ``paligemma_selection_key`` ranks OCR-clean dual-view candidates by the
         official OFF/ON mean final, then the weaker view, then aesthetic. A
         refinement that lifts aesthetic but drops VQA therefore loses on the
-        mean final and is discarded.
+        mean final and is discarded. A refinement that lifts VQA but drops
+        aesthetic is also discarded, which blocks the Round 9 b679e3 collapse.
+        Abstract winners use compact-mass profiles instead of dense 8–10 color
+        traces.
         """
         original_svg = str(winner.get("svg") or "")
         refine_started = time.perf_counter()
         seen_svg = {original_svg}
-        profiles = VECTORIZE_AESTHETIC_PROFILES[:AESTHETIC_REFINEMENT_MAX_PROFILES]
+        abstract = classify_category(description) == "abstract"
+        profile_source = VECTORIZE_ABSTRACT_PROFILES if abstract else VECTORIZE_AESTHETIC_PROFILES
+        profiles = profile_source[:AESTHETIC_REFINEMENT_MAX_PROFILES]
         refined, tried = self._refine_raster_with_profiles(
             winner,
             description,
@@ -1837,12 +1951,30 @@ class DiffusionSvgBackend:
         stats = _RerankStats(rows, summary)
         self.last_rerank_stats = stats
 
-    def _vectorize(self, image: Any, vectorizer: str, *, suppress_overlays: bool = False) -> str:
+    def _vectorize(
+        self,
+        image: Any,
+        vectorizer: str,
+        *,
+        suppress_overlays: bool = False,
+        description: str = "",
+    ) -> str:
         if vectorizer == "vtracer":
             return image_to_svg_vtracer(image)
+        compact = classify_category(description) == "abstract"
+        kwargs: dict[str, Any] = {}
         if suppress_overlays:
-            return image_to_svg(image, suppress_overlays=True)
-        return image_to_svg(image)
+            kwargs["suppress_overlays"] = True
+        if compact:
+            kwargs["compact_masses"] = True
+        if not kwargs:
+            return image_to_svg(image)
+        try:
+            return image_to_svg(image, **kwargs)
+        except TypeError:
+            if suppress_overlays:
+                return image_to_svg(image, suppress_overlays=True)
+            return image_to_svg(image)
 
     def _active_vectorizers(self) -> tuple[str, ...]:
         active: list[str] = []

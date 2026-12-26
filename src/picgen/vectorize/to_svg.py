@@ -30,6 +30,9 @@ _EPSILON_COARSE = 0.028
 _MAX_SEARCH_COLORS = 10
 _MODEST_REFINE_COLORS = 8
 _MICRO_FRAGMENT_AREA = 56.0
+_COMPACT_MIN_AREA = 80.0
+_COMPACT_FRAGMENT_AREA = 96.0
+_COMPACT_EPSILON = 0.011
 _PRIMARY_COLOR_DISTANCE = 12.0
 _PRIMARY_FILL_DISTANCE = 18.0
 _PRIMARY_COLOR_FRACTION = 0.02
@@ -415,11 +418,17 @@ def _luminance_rgb(color: RGB) -> float:
     return 0.2126 * r + 0.7152 * g + 0.0722 * b
 
 
-def _keep_polygon_for_svg(polygon: Polygon, canvas_size: int) -> bool:
+def _keep_polygon_for_svg(
+    polygon: Polygon,
+    canvas_size: int,
+    *,
+    compact_masses: bool = False,
+) -> bool:
     """Drop micro-fragments that median/JPEG preprocessing would smear away."""
     if _is_compact_highlight_polygon(polygon):
         return True
-    if polygon.area >= _MICRO_FRAGMENT_AREA:
+    floor = _COMPACT_FRAGMENT_AREA if compact_masses else _MICRO_FRAGMENT_AREA
+    if polygon.area >= floor:
         return True
     return _is_structural_polygon(polygon, canvas_size)
 
@@ -509,6 +518,7 @@ def polygons_to_svg(
     max_bytes: int = _DEFAULT_MAX_BYTES,
     canvas_size: int = _DEFAULT_CANVAS,
     drop_dark_squiggles: bool = False,
+    compact_masses: bool = False,
 ) -> str:
     """Assemble a compact SVG, adding scored shapes until the byte budget is full."""
     if canvas_size <= 0:
@@ -533,7 +543,7 @@ def polygons_to_svg(
             continue
         if drop_dark_squiggles and is_dark_squiggle_polygon(polygon, canvas_size):
             continue
-        if not _keep_polygon_for_svg(polygon, canvas_size):
+        if not _keep_polygon_for_svg(polygon, canvas_size, compact_masses=compact_masses):
             continue
         path_d = _polygon_path_data(polygon)
         if not path_d:
@@ -577,6 +587,7 @@ def select_polygons_for_svg(
     max_bytes: int = _DEFAULT_MAX_BYTES,
     canvas_size: int = _DEFAULT_CANVAS,
     drop_dark_squiggles: bool = False,
+    compact_masses: bool = False,
 ) -> list[Polygon]:
     """Return the polygons that ``polygons_to_svg`` would keep, in paint order."""
     budget = _hard_budget(max_bytes)
@@ -591,7 +602,7 @@ def select_polygons_for_svg(
             continue
         if drop_dark_squiggles and is_dark_squiggle_polygon(polygon, canvas_size):
             continue
-        if not _keep_polygon_for_svg(polygon, canvas_size):
+        if not _keep_polygon_for_svg(polygon, canvas_size, compact_masses=compact_masses):
             continue
         path_d = _polygon_path_data(polygon)
         if not path_d:
@@ -778,6 +789,7 @@ def _render_svg(
     canvas_size: int,
     epsilon_ratio: float,
     min_area: float | None = None,
+    compact_masses: bool = False,
 ) -> str:
     polygons = extract_polygons(
         labels,
@@ -792,6 +804,7 @@ def _render_svg(
             palette,
             max_bytes=budget,
             canvas_size=canvas_size,
+            compact_masses=compact_masses,
         )
     )
 
@@ -922,6 +935,7 @@ def image_to_svg(
     epsilon_ratio: float | None = None,
     min_area: float | None = None,
     smooth: bool = False,
+    compact_masses: bool = False,
 ) -> str:
     """Convert a raster image into a constraint-valid SVG string.
 
@@ -936,16 +950,26 @@ def image_to_svg(
     tightens geometry, so named fills such as khaki and silver stay compact.
     When the default 6-color pass still leaves the byte window unused, one
     richer 8-color pass may run if it preserves those primary fills.
+    ``compact_masses=True`` is the abstract path: coarser geometry, larger
+    fragment floors, and no 8-color budget fill, so triangles and crescents
+    stay bold color masses instead of speckled 10 KB traces.
     """
     budget, low, _target = _budget_window(max_bytes, target_bytes)
     source: ImageLike = suppress_text_overlays(image) if suppress_overlays else image
+    compact = bool(compact_masses)
     labels, palette = quantize_image(
         source,
         n_colors=n_colors,
         working_size=canvas_size,
         smooth=bool(smooth),
+        compact_masses=compact,
     )
-    first_epsilon = _EPSILON_DEFAULT if epsilon_ratio is None else float(epsilon_ratio)
+    if min_area is None and compact:
+        min_area = _COMPACT_MIN_AREA
+    if epsilon_ratio is None:
+        first_epsilon = _COMPACT_EPSILON if compact else _EPSILON_DEFAULT
+    else:
+        first_epsilon = float(epsilon_ratio)
     svg = _render_svg(
         labels,
         palette,
@@ -953,6 +977,7 @@ def image_to_svg(
         canvas_size=canvas_size,
         epsilon_ratio=first_epsilon,
         min_area=min_area,
+        compact_masses=compact,
     )
     size = _svg_size(svg) if svg else 0
     pinned_epsilon = epsilon_ratio is not None
@@ -966,9 +991,10 @@ def image_to_svg(
             canvas_size=canvas_size,
             epsilon_ratio=_EPSILON_COARSE,
             min_area=min_area,
+            compact_masses=compact,
         )
         size = _svg_size(svg) if svg else 0
-    elif (not pinned_epsilon) and size < low:
+    elif (not pinned_epsilon) and (not compact) and size < low:
         refined = _render_svg(
             labels,
             palette,
@@ -976,6 +1002,7 @@ def image_to_svg(
             canvas_size=canvas_size,
             epsilon_ratio=_EPSILON_FINE,
             min_area=min_area,
+            compact_masses=compact,
         )
         if _svg_is_legal(refined, budget) and _svg_size(refined) > size:
             svg = refined
@@ -987,6 +1014,7 @@ def image_to_svg(
         and (not pinned_palette)
         and min_area is None
         and (not smooth)
+        and (not compact)
         and size < low
     ):
         richer_colors = min(_MODEST_REFINE_COLORS, max(int(n_colors) + 2, int(n_colors)))
@@ -1027,7 +1055,15 @@ def image_to_svg(
         canvas_size=canvas_size,
         epsilon_ratio=_EPSILON_COARSE,
         min_area=min_area,
+        compact_masses=compact,
     )
     if _svg_is_legal(fallback, budget):
         return fallback
-    return polygons_to_svg([], labels, palette, max_bytes=budget, canvas_size=canvas_size)
+    return polygons_to_svg(
+        [],
+        labels,
+        palette,
+        max_bytes=budget,
+        canvas_size=canvas_size,
+        compact_masses=compact,
+    )

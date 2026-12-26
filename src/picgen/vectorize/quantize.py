@@ -735,6 +735,7 @@ def _stabilize_palette(
     palette: list[RGB],
     *,
     n_colors: int,
+    compact_masses: bool = False,
 ) -> tuple[np.ndarray, list[RGB]]:
     """Keep a Round 0-like compact palette of bold, contiguous named fills."""
     if not palette:
@@ -742,6 +743,12 @@ def _stabilize_palette(
     stable_labels, stable_palette = _merge_duplicate_colors(labels, palette)
     stable_labels, stable_palette = _merge_near_duplicate_colors(stable_labels, stable_palette)
     stable_labels, stable_palette = _merge_blend_colors(stable_labels, stable_palette)
+    if compact_masses:
+        # Abstract rasters keep large named masses, but fold speckled shade
+        # leftovers that survived Round 9 coherent-blend protection.
+        stable_labels, stable_palette = _merge_fragmented_colors(stable_labels, stable_palette)
+        stable_labels = _absorb_small_components(stable_labels, max(_MIN_COMPONENT_AREA, 36))
+        stable_labels, stable_palette = _compact_palette(stable_labels, stable_palette)
     stable_labels = _median_labels(stable_labels)
     stable_labels, stable_palette = _compact_palette(stable_labels, stable_palette)
     stable_labels, stable_palette = _snap_named_colors(stable_labels, stable_palette)
@@ -862,6 +869,7 @@ def quantize_image(
     *,
     smooth: bool = False,
     cleanup: bool = False,
+    compact_masses: bool = False,
 ) -> tuple[np.ndarray, list[RGB]]:
     """Resize and reduce an image to ``n_colors`` palette entries.
 
@@ -876,7 +884,8 @@ def quantize_image(
     stay in the palette so fashion and abstract rasters keep Round 0-like
     detail. Palettes of six or fewer colors keep those named hues distinct
     even when ``cleanup=True``. Pass ``smooth=True`` and/or ``cleanup=True``
-    to opt into the heavier Round 2–3 filters.
+    to opt into the heavier Round 2–3 filters. ``compact_masses=True`` keeps
+    large abstract fills while folding speckled shade fragments.
     """
     if n_colors < 1:
         raise ValueError("n_colors must be at least 1")
@@ -890,7 +899,12 @@ def quantize_image(
         labels, palette = _palette_from_unique(rgb)
         if cleanup:
             labels, palette = _cleanup_quantized(labels, palette)
-        labels, palette = _stabilize_palette(labels, palette, n_colors=n_colors)
+        labels, palette = _stabilize_palette(
+            labels,
+            palette,
+            n_colors=n_colors,
+            compact_masses=compact_masses,
+        )
         labels, palette = _stamp_bright_specks(resized, labels, palette)
         labels, palette = _limit_palette_size(labels, palette, max(1, int(n_colors) + 1))
         return _sort_palette(labels, palette)
@@ -899,13 +913,23 @@ def quantize_image(
     if cluster_count == 1:
         mean = _as_rgb_tuple(np.rint(rgb.reshape(-1, 3).mean(axis=0)).astype(np.int32))
         labels = np.zeros(rgb.shape[:2], dtype=np.int32)
-        labels, palette = _stabilize_palette(labels, [mean], n_colors=n_colors)
+        labels, palette = _stabilize_palette(
+            labels,
+            [mean],
+            n_colors=n_colors,
+            compact_masses=compact_masses,
+        )
         labels, palette = _stamp_bright_specks(resized, labels, palette)
         labels, palette = _limit_palette_size(labels, palette, max(1, int(n_colors) + 1))
         return _sort_palette(labels, palette)
 
     labels, palette = _kmeans_quantize(rgb, cluster_count, seed=seed, cleanup=cleanup)
-    labels, palette = _stabilize_palette(labels, palette, n_colors=n_colors)
+    labels, palette = _stabilize_palette(
+        labels,
+        palette,
+        n_colors=n_colors,
+        compact_masses=compact_masses,
+    )
     labels, palette = _stamp_bright_specks(resized, labels, palette)
     labels, palette = _limit_palette_size(labels, palette, max(1, int(n_colors) + 1))
     return _sort_palette(labels, palette)
