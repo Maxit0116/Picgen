@@ -777,8 +777,14 @@ def _render_svg(
     budget: int,
     canvas_size: int,
     epsilon_ratio: float,
+    min_area: float | None = None,
 ) -> str:
-    polygons = extract_polygons(labels, palette, epsilon_ratio=epsilon_ratio)
+    polygons = extract_polygons(
+        labels,
+        palette,
+        min_area=min_area,
+        epsilon_ratio=epsilon_ratio,
+    )
     return strip_stroke_attributes(
         polygons_to_svg(
             polygons,
@@ -914,6 +920,8 @@ def image_to_svg(
     target_bytes: int | None = None,
     suppress_overlays: bool = False,
     epsilon_ratio: float | None = None,
+    min_area: float | None = None,
+    smooth: bool = False,
 ) -> str:
     """Convert a raster image into a constraint-valid SVG string.
 
@@ -922,14 +930,21 @@ def image_to_svg(
     via ``suppress_overlays=True``. At most one fallback pass runs when the
     first SVG is over budget or clearly under-utilizing the byte window.
 
-    Callers may pin ``n_colors`` or ``epsilon_ratio`` for deterministic
-    perturbation variants such as ``n_colors=8`` or ``epsilon_ratio=0.011``.
-    Under-budget refinement keeps the primary palette and only tightens
-    geometry, so named fills such as khaki and silver stay compact.
+    Callers may pin ``n_colors``, ``epsilon_ratio``, ``min_area``, or
+    ``smooth`` for deterministic perturbation and Stage-2 refinement
+    variants. Under-budget refinement keeps the primary palette and only
+    tightens geometry, so named fills such as khaki and silver stay compact.
+    When the default 6-color pass still leaves the byte window unused, one
+    richer 8-color pass may run if it preserves those primary fills.
     """
     budget, low, _target = _budget_window(max_bytes, target_bytes)
     source: ImageLike = suppress_text_overlays(image) if suppress_overlays else image
-    labels, palette = quantize_image(source, n_colors=n_colors, working_size=canvas_size)
+    labels, palette = quantize_image(
+        source,
+        n_colors=n_colors,
+        working_size=canvas_size,
+        smooth=bool(smooth),
+    )
     first_epsilon = _EPSILON_DEFAULT if epsilon_ratio is None else float(epsilon_ratio)
     svg = _render_svg(
         labels,
@@ -937,9 +952,11 @@ def image_to_svg(
         budget=budget,
         canvas_size=canvas_size,
         epsilon_ratio=first_epsilon,
+        min_area=min_area,
     )
     size = _svg_size(svg) if svg else 0
     pinned_epsilon = epsilon_ratio is not None
+    pinned_palette = int(n_colors) != 6
 
     if not _svg_is_legal(svg, budget) or size > budget:
         svg = _render_svg(
@@ -948,7 +965,9 @@ def image_to_svg(
             budget=budget,
             canvas_size=canvas_size,
             epsilon_ratio=_EPSILON_COARSE,
+            min_area=min_area,
         )
+        size = _svg_size(svg) if svg else 0
     elif (not pinned_epsilon) and size < low:
         refined = _render_svg(
             labels,
@@ -956,9 +975,47 @@ def image_to_svg(
             budget=budget,
             canvas_size=canvas_size,
             epsilon_ratio=_EPSILON_FINE,
+            min_area=min_area,
         )
         if _svg_is_legal(refined, budget) and _svg_size(refined) > size:
             svg = refined
+            size = _svg_size(svg)
+
+    if (
+        _svg_is_legal(svg, budget)
+        and (not pinned_epsilon)
+        and (not pinned_palette)
+        and min_area is None
+        and (not smooth)
+        and size < low
+    ):
+        richer_colors = min(_MODEST_REFINE_COLORS, max(int(n_colors) + 2, int(n_colors)))
+        if richer_colors > int(n_colors):
+            richer_labels, richer_palette = quantize_image(
+                source,
+                n_colors=richer_colors,
+                working_size=canvas_size,
+                smooth=False,
+            )
+            primary = _primary_palette_colors(labels, palette)
+            richer = _render_svg(
+                richer_labels,
+                richer_palette,
+                budget=budget,
+                canvas_size=canvas_size,
+                epsilon_ratio=_EPSILON_FINE,
+            )
+            richer_size = _svg_size(richer) if richer else 0
+            if (
+                _svg_is_legal(richer, budget)
+                and richer_size > size
+                and richer_size <= budget
+                and _palette_preserves_primary(primary, richer_palette)
+                and _svg_keeps_primary_fills(richer, primary)
+            ):
+                svg = richer
+                size = richer_size
+                labels, palette = richer_labels, richer_palette
 
     if _svg_is_legal(svg, budget):
         return svg
@@ -969,6 +1026,7 @@ def image_to_svg(
         budget=budget,
         canvas_size=canvas_size,
         epsilon_ratio=_EPSILON_COARSE,
+        min_area=min_area,
     )
     if _svg_is_legal(fallback, budget):
         return fallback

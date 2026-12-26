@@ -471,14 +471,14 @@ def test_notebook_json_round6_matrix_and_preflight_probe():
     text = _notebook_text()
     configs = _phase_a_configs()
     assert [cfg["name"] for cfg in configs] == [
-        "sd-turbo-r8-c2-pg",
-        "sd-turbo-r8-c4-pg",
-        "sd-turbo-r8-c6-pg",
+        "sd-turbo-r9-c4-pg",
+        "sd-turbo-r9-c6-pg",
+        "sd-turbo-r9-c8-pg",
     ]
     expected_candidates = {
-        "sd-turbo-r8-c2-pg": 2,
-        "sd-turbo-r8-c4-pg": 4,
-        "sd-turbo-r8-c6-pg": 6,
+        "sd-turbo-r9-c4-pg": 4,
+        "sd-turbo-r9-c6-pg": 6,
+        "sd-turbo-r9-c8-pg": 8,
     }
     for cfg in configs:
         flags = list(cfg["flags"])
@@ -493,7 +493,7 @@ def test_notebook_json_round6_matrix_and_preflight_probe():
     assert '"--limit", "1"' in text
     assert "paligemma_loaded is not True" in text
     assert 'ocr_source != "paligemma"' in text
-    assert "Round 8 evaluation complete. No submission.csv was written." in text
+    assert "Round 9 evaluation complete. No submission.csv was written." in text
     assert "--score-both-preprocess" in text
     assert "--require-real-scores" in text
     assert "ocr_hits" in text

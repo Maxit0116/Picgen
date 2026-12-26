@@ -456,9 +456,9 @@ def test_round1_notebook_mentions_eval_matrix_and_no_submission():
     notebook = json.loads((ROOT / "notebooks" / "kaggle_full_eval.ipynb").read_text(encoding="utf-8"))
     text = package_kaggle.notebook_source_text(notebook)
     assert "paligemma2-10b-mix-448" in text
-    assert "sd-turbo-r8-c2-pg" in text
-    assert "sd-turbo-r8-c4-pg" in text
-    assert "sd-turbo-r8-c6-pg" in text
+    assert "sd-turbo-r9-c4-pg" in text
+    assert "sd-turbo-r9-c6-pg" in text
+    assert "sd-turbo-r9-c8-pg" in text
     assert "--paligemma-rerank" in text
     assert "--require-real-scores" in text
     assert "kaggle_holdout" in text or "--dataset\", \"holdout\"" in text or '"holdout"' in text
