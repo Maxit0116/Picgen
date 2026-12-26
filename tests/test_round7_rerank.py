@@ -68,7 +68,7 @@ def _svg_for_shade(image: Image.Image) -> str:
 
 
 def test_round7_eval_all_constant_covers_c6():
-    assert PALIGEMMA_EVAL_ALL_CANDIDATES_MAX >= 6
+    assert PALIGEMMA_EVAL_ALL_CANDIDATES_MAX >= 8
 
 
 def test_watermark_ocr_text_is_dirty_even_under_char_limit():

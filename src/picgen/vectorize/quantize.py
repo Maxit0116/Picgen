@@ -37,6 +37,12 @@ _BLEND_SEGMENT_DISTANCE = 12.0
 _BLEND_MAX_FRACTION = 0.05
 _BLEND_MIN_T = 0.18
 _BLEND_MAX_T = 0.82
+# Coherent shade / texture masses sit between two fills the same way AA
+# halos do, but they occupy compact regions. Folding them away flattened
+# Round 8 fashion/abstract SVGs into 3–4 KB posters and dropped aesthetic.
+_BLEND_COHERENT_MEDIAN_AREA = 40.0
+_BLEND_COHERENT_MAX_COMPONENTS = 8
+_BLEND_NAMED_PROTECT_DISTANCE = 20.0
 _NAMED_SNAP_DISTANCE = 14.0
 _NAMED_SNAP_MARGIN = 8.0
 _NAMED_SNAP_MIN_FRACTION = 0.012
@@ -589,13 +595,23 @@ def _merge_blend_colors(
         if len(merged_palette) <= 2:
             break
         counts = np.bincount(merged_labels.ravel(), minlength=len(merged_palette)).astype(np.int64)
+        stats = _component_stats(merged_labels, len(merged_palette))
         chosen: tuple[int, int] | None = None
         order = sorted(range(len(merged_palette)), key=lambda index: (int(counts[index]), index))
         for index in order:
             pixels = int(counts[index])
             if pixels <= 0 or pixels > canvas * _BLEND_MAX_FRACTION:
                 continue
-            if _near_named_color(merged_palette[index]):
+            if _near_named_color(
+                merged_palette[index],
+                max_distance=_BLEND_NAMED_PROTECT_DISTANCE,
+            ):
+                continue
+            components, median_area, _pixels = stats[index]
+            if (
+                median_area >= _BLEND_COHERENT_MEDIAN_AREA
+                and components <= _BLEND_COHERENT_MAX_COMPONENTS
+            ):
                 continue
             best_target = -1
             best_distance = 1e9
@@ -855,10 +871,12 @@ def quantize_image(
 
     The default path keeps Round 0 fidelity: no bilateral smoothing and no
     rare-color / dark-blob cleanup. After k-means, near-duplicate shades and
-    anti-alias blends are folded together so khaki, silver, beige, tan, grey,
-    and azure stay bold contiguous fills. Palettes of six or fewer colors keep
-    those named hues distinct even when ``cleanup=True``. Pass ``smooth=True``
-    and/or ``cleanup=True`` to opt into the heavier Round 2–3 filters.
+    fragmented anti-alias blends are folded together so khaki, silver, beige,
+    tan, grey, and azure stay bold contiguous fills. Coherent shading masses
+    stay in the palette so fashion and abstract rasters keep Round 0-like
+    detail. Palettes of six or fewer colors keep those named hues distinct
+    even when ``cleanup=True``. Pass ``smooth=True`` and/or ``cleanup=True``
+    to opt into the heavier Round 2–3 filters.
     """
     if n_colors < 1:
         raise ValueError("n_colors must be at least 1")
