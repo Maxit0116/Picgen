@@ -296,10 +296,11 @@ def test_pipeline_ocr_guard_downweights_text_candidate(monkeypatch):
     assert check_svg_constraints(svg)
     completed = backend._completed
     assert len(completed) == 2
-    by_index = {index: score for index, _svg, score in completed}
+    by_index = {index: score for _tier, score, index, _svg in completed}
+    svg_by_index = {index: item_svg for _tier, _score, index, item_svg in completed}
     # seed 42 -> text image, seed 43 -> shape image
     assert by_index[0] < by_index[1]
-    assert svg == completed[1][1]
+    assert svg == svg_by_index[1]
 
 
 def test_default_svg_still_legal_after_metric_opt_enabled():

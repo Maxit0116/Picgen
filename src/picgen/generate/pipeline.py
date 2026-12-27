@@ -76,13 +76,20 @@ VECTORIZE_ABSTRACT_PROFILES: tuple[dict[str, Any], ...] = (
     {"n_colors": 6, "epsilon_ratio": 0.008, "smooth": True, "compact_masses": True},
 )
 AESTHETIC_REFINEMENT_MAX_PROFILES = 4
-AESTHETIC_REFINEMENT_MAX_SECONDS = 25.0
+AESTHETIC_REFINEMENT_MAX_SECONDS = 40.0
 AESTHETIC_REFINEMENT_RUNNER_UP_MARGIN = 0.012
+AESTHETIC_REFINEMENT_RUNNER_UP_PROFILES = 4
 AESTHETIC_REFINEMENT_MAX_BYTES = 10000
 AESTHETIC_REFINEMENT_MAX_DROP = 0.004
 ABSTRACT_AESTHETIC_GAP = 0.018
 ABSTRACT_FINAL_SLACK = 0.08
 ABSTRACT_FINAL_FLOOR = 0.66
+ABSTRACT_NEAR_TIE_FINAL = 0.004
+VQA_COLLAPSE_CEILING = 0.28
+VQA_RECOVERY_MARGIN = 0.18
+STAGE1_COMPLETED_TIER = 0
+STAGE2_DIRTY_COMPLETED_TIER = 1
+STAGE2_CLEAN_COMPLETED_TIER = 2
 _WATERMARK_OCR_RE = re.compile(
     r"(@[\w.]+|https?://|www\.|\.com\b|instagram|shutterstock|getty|unsplash|art_of_)",
     re.IGNORECASE,
@@ -263,6 +270,44 @@ def candidate_view_aesthetic(item: dict[str, Any]) -> float:
     return 0.0
 
 
+def _candidate_view_metric(item: dict[str, Any], key: str) -> float | None:
+    raw = item.get("raw_view") or {}
+    preprocessed = item.get("preprocessed_view") or {}
+    raw_value = raw.get(key)
+    prep_value = preprocessed.get(key)
+    if raw_value is not None and prep_value is not None:
+        return float(0.5 * float(raw_value) + 0.5 * float(prep_value))
+    metrics = item.get("metrics") if isinstance(item.get("metrics"), dict) else item
+    if isinstance(metrics, dict) and metrics.get(key) is not None:
+        return float(metrics[key])
+    if raw_value is not None:
+        return float(raw_value)
+    if prep_value is not None:
+        return float(prep_value)
+    return None
+
+
+def candidate_view_vqa(item: dict[str, Any]) -> float:
+    """Mean official-view VQA, preferring OCR-adjusted scores when present."""
+    adjusted = _candidate_view_metric(item, "vqa_adjusted")
+    if adjusted is not None:
+        return float(adjusted)
+    raw_vqa = _candidate_view_metric(item, "vqa")
+    if raw_vqa is not None:
+        return float(raw_vqa)
+    final = official_mean_final(item.get("raw_view"), item.get("preprocessed_view"))
+    if final is not None:
+        return float(final)
+    return float(item.get("score") or 0.0)
+
+
+def _candidate_mean_final(item: dict[str, Any]) -> float:
+    final = official_mean_final(item.get("raw_view"), item.get("preprocessed_view"))
+    if final is None:
+        return float(item.get("score") or 0.0)
+    return float(final)
+
+
 def recover_abstract_aesthetic_winner(
     evaluated: list[dict[str, Any]],
     winner: dict[str, Any],
@@ -307,6 +352,89 @@ def recover_abstract_aesthetic_winner(
             paligemma_selection_key(item),
         ),
     )
+
+
+def recover_abstract_near_tie_winner(
+    evaluated: list[dict[str, Any]],
+    winner: dict[str, Any],
+    description: str,
+) -> dict[str, Any]:
+    """On abstract near-ties, keep the prettier OCR-clean SVG.
+
+    Extra c8 candidates can beat a better-refinable abstract raster by a few
+    thousandths of unrefined Stage-2 final. When official mean finals sit
+    inside ``ABSTRACT_NEAR_TIE_FINAL``, aesthetic decides instead of the
+    narrow VQA edge.
+    """
+    if classify_category(description) != "abstract":
+        return winner
+    if not winner.get("ocr_clean"):
+        return winner
+    winner_final = _candidate_mean_final(winner)
+    winner_aes = candidate_view_aesthetic(winner)
+    floor = max(ABSTRACT_FINAL_FLOOR, float(winner_final) - ABSTRACT_FINAL_SLACK)
+    eligible: list[dict[str, Any]] = []
+    for item in evaluated:
+        if not item.get("ocr_clean"):
+            continue
+        final = _candidate_mean_final(item)
+        if abs(float(final) - float(winner_final)) > ABSTRACT_NEAR_TIE_FINAL + 1e-9:
+            continue
+        if float(final) + 1e-9 < floor:
+            continue
+        if candidate_view_aesthetic(item) + 1e-9 < winner_aes:
+            continue
+        eligible.append(item)
+    if not eligible:
+        return winner
+    return max(
+        eligible,
+        key=lambda item: (
+            candidate_view_aesthetic(item),
+            _candidate_mean_final(item),
+            paligemma_selection_key(item),
+        ),
+    )
+
+
+def recover_vqa_collapse_winner(
+    evaluated: list[dict[str, Any]],
+    winner: dict[str, Any],
+) -> dict[str, Any]:
+    """Replace a VQA-collapsed winner when another OCR-clean SVG still matches.
+
+    Extra candidates can look acceptable to CLIP or aesthetic scoring while
+    official VQA falls through the floor. If the current winner's dual-view
+    VQA is collapsed and another OCR-clean candidate is clearly aligned, keep
+    the aligned SVG.
+    """
+    if not winner.get("ocr_clean"):
+        return winner
+    winner_vqa = candidate_view_vqa(winner)
+    if winner_vqa + 1e-9 >= VQA_COLLAPSE_CEILING:
+        return winner
+    eligible: list[dict[str, Any]] = []
+    for item in evaluated:
+        if not item.get("ocr_clean"):
+            continue
+        if candidate_view_vqa(item) + 1e-9 < winner_vqa + VQA_RECOVERY_MARGIN:
+            continue
+        eligible.append(item)
+    if not eligible:
+        return winner
+    return max(eligible, key=paligemma_selection_key)
+
+
+def select_stage2_winner(
+    evaluated: list[dict[str, Any]],
+    description: str,
+) -> dict[str, Any]:
+    """Rank Stage-2 candidates, then apply abstract and VQA recovery."""
+    winner = max(evaluated, key=paligemma_selection_key)
+    winner = recover_abstract_aesthetic_winner(evaluated, winner, description)
+    winner = recover_abstract_near_tie_winner(evaluated, winner, description)
+    winner = recover_vqa_collapse_winner(evaluated, winner)
+    return winner
 
 
 def paligemma_selection_key(item: dict[str, Any]) -> tuple[int, float, float, float, float]:
@@ -508,7 +636,7 @@ class DiffusionSvgBackend:
         self._lock = threading.Lock()
         self._run_lock = threading.Lock()
         self._cancel = threading.Event()
-        self._completed: list[tuple[int, str, float]] = []
+        self._completed: list[tuple[int, float, int, str]] = []
         self._constraints = SVGConstraints()
         self.last_metric_stats: list[dict[str, Any]] = []
         self.last_rerank_stats: list[dict[str, Any]] = []
@@ -573,7 +701,7 @@ class DiffusionSvgBackend:
         with self._lock:
             if not self._completed:
                 return None
-            _index, svg, _score = max(self._completed, key=lambda item: item[2])
+            _tier, _score, _index, svg = max(self._completed, key=lambda item: (item[0], item[1]))
             return svg
 
     def generate(self, description: str, questions: list[dict[str, Any]] | None = None) -> str:
@@ -924,8 +1052,7 @@ class DiffusionSvgBackend:
                     self._perturb_top_stage1_candidate(stage1[0], description, questions)
                 )
             if evaluated:
-                winner = max(evaluated, key=paligemma_selection_key)
-                winner = recover_abstract_aesthetic_winner(evaluated, winner, description)
+                winner = select_stage2_winner(evaluated, description)
                 if not winner.get("ocr_clean"):
                     recovered = self._recover_ocr_clean_candidates(
                         winner,
@@ -935,8 +1062,7 @@ class DiffusionSvgBackend:
                     )
                     if recovered:
                         evaluated.extend(recovered)
-                        winner = max(evaluated, key=paligemma_selection_key)
-                        winner = recover_abstract_aesthetic_winner(evaluated, winner, description)
+                        winner = select_stage2_winner(evaluated, description)
         finally:
             self._restore_diffusion_after_scoring()
 
@@ -957,8 +1083,7 @@ class DiffusionSvgBackend:
                     )
                     evaluated.extend(extra_evaluated)
                     if extra_evaluated:
-                        winner = max(evaluated, key=paligemma_selection_key)
-                        winner = recover_abstract_aesthetic_winner(evaluated, winner, description)
+                        winner = select_stage2_winner(evaluated, description)
                     if winner is not None and not winner.get("ocr_clean"):
                         recovered = self._recover_ocr_clean_candidates(
                             winner,
@@ -968,8 +1093,7 @@ class DiffusionSvgBackend:
                         )
                         if recovered:
                             evaluated.extend(recovered)
-                            winner = max(evaluated, key=paligemma_selection_key)
-                            winner = recover_abstract_aesthetic_winner(evaluated, winner, description)
+                            winner = select_stage2_winner(evaluated, description)
                 finally:
                     self._restore_diffusion_after_scoring()
 
@@ -990,25 +1114,23 @@ class DiffusionSvgBackend:
             return svg
 
         if winner is None:
-            winner = max(evaluated, key=paligemma_selection_key)
-            winner = recover_abstract_aesthetic_winner(evaluated, winner, description)
+            winner = select_stage2_winner(evaluated, description)
         stage2_svg = str(winner.get("svg") or "")
-        winner, refinement_tried, refinement_kept = self._refine_stage2_winner(
+        winner, refinement_tried, refinement_kept, refined_pool = self._refine_stage2_winner(
             winner,
             evaluated,
             description,
             questions,
             started=started,
         )
-        refined_svg = str(winner.get("svg") or "")
         pool = list(evaluated)
+        for item in refined_pool:
+            if all(existing is not item for existing in pool):
+                pool.append(item)
         if all(item is not winner for item in pool):
             pool.append(winner)
-        winner = recover_abstract_aesthetic_winner(pool, winner, description)
-        if str(winner.get("svg") or "") != refined_svg:
-            refinement_kept = False
-        elif str(winner.get("svg") or "") == stage2_svg:
-            refinement_kept = False
+        winner = select_stage2_winner(pool, description)
+        refinement_kept = str(winner.get("svg") or "") != stage2_svg
         self.last_rerank_summary["refinement_kept"] = bool(refinement_kept)
         svg = str(winner["svg"])
         LOGGER.info(
@@ -1359,7 +1481,12 @@ class DiffusionSvgBackend:
             }
         )
         if self._constraints.is_valid(svg):
-            self._record_completed(index, svg, float(score) if ocr_clean else float(score) - 1.0)
+            self._record_completed(
+                index,
+                svg,
+                float(score) if ocr_clean else float(score) - 1.0,
+                tier=STAGE2_CLEAN_COMPLETED_TIER if ocr_clean else STAGE2_DIRTY_COMPLETED_TIER,
+            )
         LOGGER.info(
             "stage2 candidate=%s vectorizer=%s score=%.4f ocr_clean=%s raw_ocr=%s prep_ocr=%s skipped_vqa=%s",
             index,
@@ -1613,6 +1740,7 @@ class DiffusionSvgBackend:
         profiles: tuple[dict[str, Any], ...],
         seen_svg: set[str],
         remaining: int,
+        scored_out: list[dict[str, Any]] | None = None,
     ) -> tuple[dict[str, Any], int]:
         winner = candidate
         tried = 0
@@ -1637,6 +1765,8 @@ class DiffusionSvgBackend:
                 questions,
                 perturbed=True,
             )
+            if scored_out is not None and self._refined_candidate_improves(candidate, scored):
+                scored_out.append(scored)
             LOGGER.info(
                 "aesthetic refine candidate=%s params=%s score=%.4f ocr_clean=%s bytes=%s",
                 candidate.get("index"),
@@ -1662,7 +1792,7 @@ class DiffusionSvgBackend:
         questions: list[dict[str, Any]] | None,
         *,
         started: float,
-    ) -> tuple[dict[str, Any], int, bool]:
+    ) -> tuple[dict[str, Any], int, bool, list[dict[str, Any]]]:
         """Re-vectorize the Stage-2 winner with richer profiles and keep monotonic gains.
 
         ``paligemma_selection_key`` ranks OCR-clean dual-view candidates by the
@@ -1672,6 +1802,12 @@ class DiffusionSvgBackend:
         aesthetic is also discarded, which blocks the Round 9 b679e3 collapse.
         Abstract winners use compact-mass profiles instead of dense 8–10 color
         traces.
+
+        Round 10 let the unrefined winner consume every refinement slot. When
+        an extra candidate won by a narrow Stage-2 margin, the close runner-up
+        never received the compact profiles that had lifted the same raster in
+        a smaller pool. Runner-up refinement now has a reserved profile budget
+        so a better-refinable neighbor can still overtake after tracing.
         """
         original_svg = str(winner.get("svg") or "")
         refine_started = time.perf_counter()
@@ -1679,6 +1815,7 @@ class DiffusionSvgBackend:
         abstract = classify_category(description) == "abstract"
         profile_source = VECTORIZE_ABSTRACT_PROFILES if abstract else VECTORIZE_AESTHETIC_PROFILES
         profiles = profile_source[:AESTHETIC_REFINEMENT_MAX_PROFILES]
+        refined_pool: list[dict[str, Any]] = []
         refined, tried = self._refine_raster_with_profiles(
             winner,
             description,
@@ -1688,53 +1825,65 @@ class DiffusionSvgBackend:
             profiles=profiles,
             seen_svg=seen_svg,
             remaining=AESTHETIC_REFINEMENT_MAX_PROFILES,
+            scored_out=refined_pool,
         )
         kept = str(refined.get("svg") or "") != original_svg
-        remaining = AESTHETIC_REFINEMENT_MAX_PROFILES - tried
-        if remaining > 0 and not self._refinement_budget_exhausted(started, refine_started):
-            ranked = sorted(evaluated, key=paligemma_selection_key, reverse=True)
-            runner_up = next(
-                (
-                    item
-                    for item in ranked
-                    if str(item.get("svg") or "") != original_svg
-                    and item.get("image") is not None
-                ),
-                None,
+        runner_up = self._close_refinement_runner_up(winner, evaluated, original_svg)
+        if runner_up is not None and not self._refinement_budget_exhausted(started, refine_started):
+            runner_refined, runner_tried = self._refine_raster_with_profiles(
+                runner_up,
+                description,
+                questions,
+                started=started,
+                refine_started=refine_started,
+                profiles=profiles[:AESTHETIC_REFINEMENT_RUNNER_UP_PROFILES],
+                seen_svg=seen_svg,
+                remaining=AESTHETIC_REFINEMENT_RUNNER_UP_PROFILES,
+                scored_out=refined_pool,
             )
-            if runner_up is not None:
-                winner_mean = official_mean_final(
-                    winner.get("raw_view"),
-                    winner.get("preprocessed_view"),
-                )
-                runner_mean = official_mean_final(
-                    runner_up.get("raw_view"),
-                    runner_up.get("preprocessed_view"),
-                )
-                close = (
-                    winner_mean is not None
-                    and runner_mean is not None
-                    and abs(float(winner_mean) - float(runner_mean))
-                    <= AESTHETIC_REFINEMENT_RUNNER_UP_MARGIN
-                )
-                if close:
-                    runner_refined, runner_tried = self._refine_raster_with_profiles(
-                        runner_up,
-                        description,
-                        questions,
-                        started=started,
-                        refine_started=refine_started,
-                        profiles=profiles[:2],
-                        seen_svg=seen_svg,
-                        remaining=min(2, remaining),
-                    )
-                    tried += runner_tried
-                    if self._refined_candidate_improves(refined, runner_refined):
-                        refined = runner_refined
-                        kept = True
+            tried += runner_tried
+            if self._refined_candidate_improves(refined, runner_refined):
+                refined = runner_refined
+                kept = True
         self.last_rerank_summary["refinement_tried"] = int(tried)
         self.last_rerank_summary["refinement_kept"] = bool(kept)
-        return refined, tried, kept
+        return refined, tried, kept, refined_pool
+
+    def _close_refinement_runner_up(
+        self,
+        winner: dict[str, Any],
+        evaluated: list[dict[str, Any]],
+        original_svg: str,
+    ) -> dict[str, Any] | None:
+        ranked = sorted(evaluated, key=paligemma_selection_key, reverse=True)
+        runner_up = next(
+            (
+                item
+                for item in ranked
+                if str(item.get("svg") or "") != original_svg
+                and item.get("image") is not None
+            ),
+            None,
+        )
+        if runner_up is None:
+            return None
+        winner_mean = official_mean_final(
+            winner.get("raw_view"),
+            winner.get("preprocessed_view"),
+        )
+        runner_mean = official_mean_final(
+            runner_up.get("raw_view"),
+            runner_up.get("preprocessed_view"),
+        )
+        close = (
+            winner_mean is not None
+            and runner_mean is not None
+            and abs(float(winner_mean) - float(runner_mean))
+            <= AESTHETIC_REFINEMENT_RUNNER_UP_MARGIN
+        )
+        if close:
+            return runner_up
+        return None
 
     def _vectorize_perturbed(self, image: Any, params: dict[str, Any]) -> str | None:
         converter = image_to_svg
@@ -2046,6 +2195,12 @@ class DiffusionSvgBackend:
         with self._lock:
             self._completed = []
 
-    def _record_completed(self, index: int, svg: str, score: float) -> None:
+    def _record_completed(
+        self,
+        index: int,
+        svg: str,
+        score: float,
+        tier: int = STAGE1_COMPLETED_TIER,
+    ) -> None:
         with self._lock:
-            self._completed.append((index, svg, score))
+            self._completed.append((int(tier), float(score), int(index), svg))
