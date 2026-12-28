@@ -62,7 +62,7 @@ def test_predict_never_raises_when_timeout_helper_breaks(monkeypatch, caplog):
     def explode(*_args, **_kwargs):
         raise ValueError("timeout-helper-broken")
 
-    monkeypatch.setattr("picgen.model.run_with_timeout", explode)
+    monkeypatch.setattr("picgen.model.run_with_timeout_status", explode)
 
     with caplog.at_level(logging.ERROR, logger="picgen.model"):
         svg = model.predict("a purple forest at dusk")

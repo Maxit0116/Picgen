@@ -82,6 +82,17 @@ _CLOTHING_WORDS = (
     "tote",
 )
 
+_CLOTHING_COMPOUNDS = (
+    "peacoat",
+    "overcoat",
+    "raincoat",
+    "waistcoat",
+    "trenchcoat",
+    "tshirt",
+    "sweatshirt",
+    "undershirt",
+)
+
 _CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
     "fashion": _CLOTHING_WORDS
     + (
@@ -397,11 +408,15 @@ def build_prompt(description: str, category: str | None = None) -> str:
     routed = classify_category(text, category)
     if routed in _CATEGORY_PROMPT_EXTRAS:
         extras.extend(_CATEGORY_PROMPT_EXTRAS[routed])
-    if any(word in lowered for word in _CLOTHING_WORDS):
+    if any(_has_word(lowered, word) for word in _CLOTHING_WORDS) or any(
+        _has_word(lowered, word) for word in _CLOTHING_COMPOUNDS
+    ):
         extras.append(FASHION_ISOLATION_HINT)
-    if "plain" in lowered:
+    if _has_word(lowered, "plain"):
         extras.append("wide empty landscape, open horizon")
-    if "checkered" in lowered or "checker" in lowered:
+    if routed == "fashion" and (
+        _has_word(lowered, "checkered") or _has_word(lowered, "checker")
+    ):
         extras.append("the garment itself has a checker pattern")
     # Keep insertion order while dropping duplicate hint fragments.
     # The combined fashion suffix is a distinct string from the category
@@ -415,20 +430,46 @@ def build_prompt(description: str, category: str | None = None) -> str:
     return _fit_prompt_word_budget(text, deduped)
 
 
+ANTI_TEXT_SUFFIX = "no text, no letters, no watermark"
+
+
+def _has_word(text: str, word: str) -> bool:
+    return re.search(rf"\b{re.escape(word)}\b", text) is not None
+
+
 def _fit_prompt_word_budget(text: str, extras: list[str]) -> str:
     """Join extras and drop lower-priority fragments if the prompt exceeds 55 words."""
-    prompt = f"{text}, {', '.join(extras)}"
+    prompt = f"{text}, {', '.join(extras)}" if extras else text
     if len(prompt.split()) <= PROMPT_WORD_BUDGET:
-        return prompt
+        return _ensure_anti_text_suffix(prompt)
     trimmed = list(extras)
     for droppable in _BUDGET_DROPPABLE_EXTRAS:
         if droppable not in trimmed:
             continue
         trimmed.remove(droppable)
-        prompt = f"{text}, {', '.join(trimmed)}"
+        prompt = f"{text}, {', '.join(trimmed)}" if trimmed else text
         if len(prompt.split()) <= PROMPT_WORD_BUDGET:
-            return prompt
-    return prompt
+            return _ensure_anti_text_suffix(prompt)
+    protected = {STYLE_SUFFIX}
+    while trimmed and len((f"{text}, {', '.join(trimmed)}" if trimmed else text).split()) > PROMPT_WORD_BUDGET:
+        drop_at = None
+        for index in range(len(trimmed) - 1, -1, -1):
+            if trimmed[index] not in protected:
+                drop_at = index
+                break
+        if drop_at is None:
+            break
+        trimmed.pop(drop_at)
+    prompt = f"{text}, {', '.join(trimmed)}" if trimmed else text
+    return _ensure_anti_text_suffix(prompt)
+
+
+def _ensure_anti_text_suffix(prompt: str) -> str:
+    if ANTI_TEXT_SUFFIX in prompt:
+        return prompt
+    if not prompt:
+        return ANTI_TEXT_SUFFIX
+    return f"{prompt}, {ANTI_TEXT_SUFFIX}"
 
 
 def build_negative_prompt(category: str | None = None) -> str:

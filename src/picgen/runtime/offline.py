@@ -40,6 +40,7 @@ def enable_offline_mode() -> None:
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
     os.environ.setdefault("HF_DATASETS_OFFLINE", "1")
     os.environ.setdefault("PICGEN_OFFLINE", "1")
+    os.environ.setdefault("DIFFUSERS_OFFLINE", "1")
 
 
 def is_offline() -> bool:
