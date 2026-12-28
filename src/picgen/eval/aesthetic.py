@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import logging
+import os
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 from PIL import Image
 
+from picgen.runtime.device import detect_device
 from picgen.runtime.offline import candidate_weight_roots, enable_offline_mode, resolve_weights_dir
+
+LOGGER = logging.getLogger("picgen.eval.aesthetic")
 
 AESTHETIC_WEIGHT_NAMES = (
     "sac+logos+ava1-l14-linearMSE.pth",
@@ -27,6 +32,12 @@ CLIP_DIR_NAMES = (
 )
 
 _MODEL_CACHE: dict[str, Any] = {}
+_MISSING_CACHE: dict[str, list[str]] = {}
+_TEXT_FEATURE_CACHE: dict[tuple[str, str], Any] = {}
+_AESTHETIC_SCAN_MAX_DEPTH = 3
+_AESTHETIC_SCAN_MAX_FILES = 256
+_HUGE_WEIGHT_ROOTS = {Path("/kaggle/input")}
+CLIP_TEXT_MAX_LENGTH = 77
 
 
 def _clip01(value: float) -> float:
@@ -43,6 +54,46 @@ def _as_rgb_array(image: Image.Image | np.ndarray) -> np.ndarray:
     return np.asarray(rgb, dtype=np.float32)
 
 
+def _is_huge_weight_root(root: Path) -> bool:
+    try:
+        resolved = root.expanduser().resolve()
+    except OSError:
+        resolved = root
+    if resolved in _HUGE_WEIGHT_ROOTS or root in _HUGE_WEIGHT_ROOTS:
+        return True
+    return False
+
+
+def _iter_bounded_pth_files(root: Path) -> list[Path]:
+    """Yield ``*.pth`` files without an unbounded rglob over huge mounts."""
+    if _is_huge_weight_root(root):
+        return []
+    matches: list[Path] = []
+    try:
+        root_resolved = root.expanduser().resolve()
+    except OSError:
+        root_resolved = root
+    try:
+        for dirpath, dirnames, filenames in os.walk(root_resolved):
+            current = Path(dirpath)
+            try:
+                relative = current.relative_to(root_resolved)
+                depth = 0 if str(relative) == "." else len(relative.parts)
+            except ValueError:
+                depth = 0
+            if depth >= _AESTHETIC_SCAN_MAX_DEPTH:
+                dirnames[:] = []
+            for name in filenames:
+                if not name.endswith(".pth"):
+                    continue
+                matches.append(current / name)
+                if len(matches) >= _AESTHETIC_SCAN_MAX_FILES:
+                    return matches
+    except OSError:
+        return matches
+    return matches
+
+
 def find_aesthetic_weights(weights_dir: str | Path | None = None) -> Path | None:
     for root in candidate_weight_roots(weights_dir):
         if not root.exists():
@@ -57,7 +108,7 @@ def find_aesthetic_weights(weights_dir: str | Path | None = None) -> Path | None
             improved = root / "improved-aesthetic-predictor" / name
             if improved.is_file():
                 return improved
-        for path in root.rglob("*.pth"):
+        for path in _iter_bounded_pth_files(root):
             lowered = path.name.lower()
             if "aesthetic" in lowered or "linearMSE".lower() in lowered or "ava1" in lowered:
                 return path
@@ -162,10 +213,26 @@ def _build_predictor(torch_mod: Any, input_size: int, state_dict: dict[str, Any]
         def forward(self, x):  # noqa: ANN001
             return self.layers(x)
 
+    def _check_incompatible(result: Any, *, context: str) -> None:
+        missing = list(getattr(result, "missing_keys", None) or [])
+        unexpected = list(getattr(result, "unexpected_keys", None) or [])
+        if missing or unexpected:
+            LOGGER.warning(
+                "Aesthetic predictor %s state_dict mismatch missing=%s unexpected=%s",
+                context,
+                missing,
+                unexpected,
+            )
+            raise ValueError(
+                f"Aesthetic predictor {context} weights mismatch: "
+                f"missing={missing} unexpected={unexpected}"
+            )
+
     if linear_only:
         model = LinearAesthetic()
         remapped = {"linear.weight": state_dict["weight"], "linear.bias": state_dict["bias"]}
-        model.load_state_dict(remapped)
+        incompatible = model.load_state_dict(remapped)
+        _check_incompatible(incompatible, context="linear")
         return model
 
     model = MLPAesthetic()
@@ -173,8 +240,121 @@ def _build_predictor(torch_mod: Any, input_size: int, state_dict: dict[str, Any]
     for key, value in state_dict.items():
         name = key[7:] if key.startswith("module.") else key
         cleaned[name] = value
-    model.load_state_dict(cleaned, strict=False)
+    incompatible = model.load_state_dict(cleaned, strict=False)
+    _check_incompatible(incompatible, context="mlp")
     return model
+
+
+def _aesthetic_clip_dtype(torch_mod: Any, device: str) -> Any:
+    if device == "cuda" and hasattr(torch_mod, "float16"):
+        return torch_mod.float16
+    return getattr(torch_mod, "float32", None)
+
+
+def _module_device(module: Any) -> Any:
+    device = getattr(module, "device", None)
+    if device is not None:
+        return device
+    parameters = getattr(module, "parameters", None)
+    if callable(parameters):
+        try:
+            first = next(parameters())
+        except (StopIteration, TypeError):
+            first = None
+        if first is not None and hasattr(first, "device"):
+            return first.device
+    return "cpu"
+
+
+def _module_dtype(module: Any) -> Any:
+    dtype = getattr(module, "dtype", None)
+    if dtype is not None:
+        return dtype
+    parameters = getattr(module, "parameters", None)
+    if callable(parameters):
+        try:
+            first = next(parameters())
+        except (StopIteration, TypeError):
+            first = None
+        if first is not None and hasattr(first, "dtype"):
+            return first.dtype
+    linear = getattr(module, "linear", None)
+    if linear is not None:
+        return _module_dtype(linear)
+    layers = getattr(module, "layers", None)
+    if layers is not None:
+        try:
+            return _module_dtype(layers[0])
+        except Exception:
+            return None
+    return None
+
+
+def _move_module(module: Any, device: str, dtype: Any | None = None) -> Any:
+    mover = getattr(module, "to", None)
+    if not callable(mover):
+        return module
+    try:
+        if dtype is not None:
+            moved = mover(device=device, dtype=dtype)
+        else:
+            moved = mover(device)
+    except TypeError:
+        try:
+            moved = mover(device)
+        except Exception:
+            return module
+        if dtype is not None:
+            caster = getattr(moved, "to", None)
+            if callable(caster):
+                try:
+                    moved = caster(dtype=dtype)
+                except Exception:
+                    pass
+    except Exception:
+        LOGGER.debug("Failed to move module to %s", device, exc_info=True)
+        return module
+    return module if moved is None else moved
+
+
+def _move_tensor(value: Any, device: Any, dtype: Any | None = None) -> Any:
+    mover = getattr(value, "to", None)
+    if not callable(mover):
+        return value
+    try:
+        if dtype is not None:
+            return mover(device=device, dtype=dtype)
+        return mover(device)
+    except TypeError:
+        try:
+            moved = mover(device)
+        except Exception:
+            return value
+        if dtype is not None:
+            caster = getattr(moved, "to", None)
+            if callable(caster):
+                try:
+                    return caster(dtype=dtype)
+                except Exception:
+                    return moved
+        return moved
+    except Exception:
+        return value
+
+
+def move_clip_processor_inputs(inputs: Any, clip_model: Any) -> Any:
+    """Move processor tensors onto the CLIP device and cast pixels to model dtype."""
+    device = _module_device(clip_model)
+    dtype = _module_dtype(clip_model)
+    if hasattr(inputs, "items"):
+        moved: dict[str, Any] = {}
+        for key, value in inputs.items():
+            if key == "pixel_values":
+                moved[key] = _move_tensor(value, device, dtype=dtype)
+            else:
+                moved[key] = _move_tensor(value, device)
+        return moved
+    return _move_tensor(inputs, device, dtype=dtype)
 
 
 def _load_clip_aesthetic(weights_dir: str | Path | None = None):
@@ -211,15 +391,22 @@ def _load_clip_aesthetic(weights_dir: str | Path | None = None):
         input_size = int(first_weight.shape[-1])
         predictor = _build_predictor(torch, input_size, payload)
         predictor.eval()
+        device = detect_device()
+        clip_dtype = _aesthetic_clip_dtype(torch, device)
+        clip_model = _move_module(clip_model, device, clip_dtype)
+        predictor = _move_module(predictor, device, None)
         bundle = {
             "torch": torch,
             "processor": processor,
             "clip_model": clip_model,
             "predictor": predictor,
+            "device": device,
+            "dtype": clip_dtype,
         }
         _MODEL_CACHE[cache_key] = bundle
         return bundle
     except Exception:
+        LOGGER.exception("Failed to load CLIP aesthetic bundle from %s", clip_dir)
         _MODEL_CACHE[cache_key] = None
         return None
 
@@ -327,7 +514,126 @@ def project_clip_image_features(
 def l2_normalize_features(features: Any) -> Any:
     """L2-normalize CLIP embeddings along the last dimension."""
     tensor = extract_clip_feature_tensor(features)
-    return tensor / tensor.norm(dim=-1, keepdim=True)
+    denom = tensor.norm(dim=-1, keepdim=True)
+    clamp = getattr(denom, "clamp", None)
+    if callable(clamp):
+        denom = clamp(min=1e-12)
+    return tensor / denom
+
+
+def encode_clip_image_features(
+    image: Image.Image,
+    weights_dir: str | Path | None = None,
+    bundle: dict[str, Any] | None = None,
+) -> Any | None:
+    """Return L2-normalized projected CLIP image features, or None if unavailable."""
+    loaded = bundle if bundle is not None else _load_clip_aesthetic(weights_dir)
+    if loaded is None:
+        return None
+    torch = loaded["torch"]
+    processor = loaded["processor"]
+    clip_model = loaded["clip_model"]
+    predictor = loaded["predictor"]
+    rgb = image.convert("RGB")
+    inputs = processor(images=rgb, return_tensors="pt")
+    inputs = move_clip_processor_inputs(inputs, clip_model)
+    inference = getattr(torch, "inference_mode", None) or torch.no_grad
+    with inference():
+        raw_features = clip_model.get_image_features(**inputs)
+        features = project_clip_image_features(
+            raw_features,
+            clip_model=clip_model,
+            expected_dim=_predictor_input_size(predictor),
+        )
+        return l2_normalize_features(features)
+
+
+def encode_clip_text_features(
+    text: str,
+    weights_dir: str | Path | None = None,
+    bundle: dict[str, Any] | None = None,
+) -> Any | None:
+    """Return cached L2-normalized CLIP text features for one prompt."""
+    prompt = (text or "").strip()
+    if not prompt:
+        return None
+    cache_key = (prompt, str(resolve_weights_dir(weights_dir)))
+    cached = _TEXT_FEATURE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    loaded = bundle if bundle is not None else _load_clip_aesthetic(weights_dir)
+    if loaded is None:
+        return None
+    torch = loaded["torch"]
+    processor = loaded["processor"]
+    clip_model = loaded["clip_model"]
+    inputs = processor(
+        text=[prompt],
+        return_tensors="pt",
+        padding=True,
+        truncation=True,
+        max_length=CLIP_TEXT_MAX_LENGTH,
+    )
+    inputs = move_clip_processor_inputs(inputs, clip_model)
+    text_kwargs = {}
+    for key in ("input_ids", "attention_mask"):
+        if hasattr(inputs, "__getitem__"):
+            try:
+                text_kwargs[key] = inputs[key]
+            except Exception:
+                continue
+        elif hasattr(inputs, key):
+            text_kwargs[key] = getattr(inputs, key)
+    inference = getattr(torch, "inference_mode", None) or torch.no_grad
+    with inference():
+        text_features = l2_normalize_features(
+            extract_clip_feature_tensor(clip_model.get_text_features(**text_kwargs))
+        )
+    _TEXT_FEATURE_CACHE[cache_key] = text_features
+    return text_features
+
+
+def aesthetic_score_from_image_features(
+    features: Any,
+    weights_dir: str | Path | None = None,
+    bundle: dict[str, Any] | None = None,
+) -> float | None:
+    loaded = bundle if bundle is not None else _load_clip_aesthetic(weights_dir)
+    if loaded is None or features is None:
+        return None
+    torch = loaded["torch"]
+    predictor = loaded["predictor"]
+    inference = getattr(torch, "inference_mode", None) or torch.no_grad
+    with inference():
+        predictor_dtype = _module_dtype(predictor)
+        predictor_device = _module_device(predictor)
+        scored_features = features
+        to_method = getattr(scored_features, "to", None)
+        if callable(to_method):
+            try:
+                if predictor_dtype is not None:
+                    scored_features = to_method(device=predictor_device, dtype=predictor_dtype)
+                else:
+                    scored_features = to_method(predictor_device)
+            except TypeError:
+                if hasattr(scored_features, "float") and predictor_dtype is None:
+                    scored_features = scored_features.float()
+        elif hasattr(scored_features, "float"):
+            scored_features = scored_features.float()
+        scored = predictor(scored_features)
+        raw = scored.reshape(-1)[0]
+        raw = raw.item() if hasattr(raw, "item") else float(raw)
+    scaled = raw / 10.0 if raw > 1.5 else raw
+    return round(_clip01(float(scaled)), 6)
+
+
+def clip_alignment_from_features(image_features: Any, text_features: Any) -> float | None:
+    if image_features is None or text_features is None:
+        return None
+    similarity = (image_features * text_features).sum(dim=-1)
+    raw = similarity.reshape(-1)[0]
+    cosine = float(raw.item() if hasattr(raw, "item") else raw)
+    return round(_clip01((cosine + 1.0) / 2.0), 6)
 
 
 def model_aesthetic_score(
@@ -337,25 +643,8 @@ def model_aesthetic_score(
     bundle = _load_clip_aesthetic(weights_dir)
     if bundle is None:
         return None
-    torch = bundle["torch"]
-    processor = bundle["processor"]
-    clip_model = bundle["clip_model"]
-    predictor = bundle["predictor"]
-    rgb = image.convert("RGB")
-    inputs = processor(images=rgb, return_tensors="pt")
-    with torch.no_grad():
-        raw_features = clip_model.get_image_features(**inputs)
-        features = project_clip_image_features(
-            raw_features,
-            clip_model=clip_model,
-            expected_dim=_predictor_input_size(predictor),
-        )
-        features = l2_normalize_features(features)
-        scored = predictor(features.float())
-        raw = scored.reshape(-1)[0]
-        raw = raw.item() if hasattr(raw, "item") else float(raw)
-    scaled = raw / 10.0 if raw > 1.5 else raw
-    return round(_clip01(float(scaled)), 6)
+    features = encode_clip_image_features(image, weights_dir=weights_dir, bundle=bundle)
+    return aesthetic_score_from_image_features(features, weights_dir=weights_dir, bundle=bundle)
 
 
 def score_aesthetic(
@@ -363,8 +652,30 @@ def score_aesthetic(
     weights_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Return a 0-1 aesthetic score and whether it came from CLIP or the proxy."""
-    missing = missing_aesthetic_models(weights_dir)
+    cache_key = str(resolve_weights_dir(weights_dir))
     pil_image = image if isinstance(image, Image.Image) else Image.fromarray(_as_rgb_array(image).astype(np.uint8))
+    if cache_key in _MODEL_CACHE:
+        missing = list(_MISSING_CACHE.get(cache_key, []))
+        model_score = None
+        if _MODEL_CACHE[cache_key] is not None:
+            model_score = model_aesthetic_score(pil_image, weights_dir=weights_dir)
+        if model_score is not None:
+            return {
+                "score": model_score,
+                "source": "clip",
+                "missing_models": [],
+            }
+        if not missing:
+            missing = missing_aesthetic_models(weights_dir)
+            _MISSING_CACHE[cache_key] = list(missing)
+        return {
+            "score": proxy_aesthetic_score(pil_image),
+            "source": "proxy",
+            "missing_models": missing,
+        }
+
+    missing = missing_aesthetic_models(weights_dir)
+    _MISSING_CACHE[cache_key] = list(missing)
     model_score = None
     if not missing:
         model_score = model_aesthetic_score(pil_image, weights_dir=weights_dir)

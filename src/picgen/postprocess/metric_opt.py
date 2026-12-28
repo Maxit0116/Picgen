@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -12,8 +13,11 @@ from lxml import etree
 from PIL import Image, ImageEnhance, ImageFilter
 
 from picgen.eval.aesthetic import (
-    extract_clip_feature_tensor,
-    l2_normalize_features,
+    _load_clip_aesthetic,
+    aesthetic_score_from_image_features,
+    clip_alignment_from_features,
+    encode_clip_image_features,
+    encode_clip_text_features,
     score_aesthetic,
 )
 from picgen.eval.ocr import detect_text, heuristic_detect_text, ocr_penalty
@@ -25,6 +29,7 @@ from picgen.svg.constraints import SVGConstraints
 from picgen.svg.render import svg_to_png
 from picgen.svg.sanitize import ensure_valid_svg
 
+LOGGER = logging.getLogger("picgen.postprocess.metric_opt")
 _PATH_TOKEN = re.compile(r"[MmLlHhVvZz]|[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?")
 _DEFAULT_MIN_AREA_RATIO = 0.0012
 _MAX_SVG_BYTES = 10000
@@ -596,53 +601,25 @@ def clip_text_image_alignment(
     image: Image.Image | np.ndarray,
     text: str,
     weights_dir: str | None = None,
+    image_features: Any | None = None,
 ) -> float | None:
     """CLIP cosine alignment mapped to 0-1. Returns None when CLIP is unavailable."""
     prompt = (text or "").strip()
     if not prompt:
         return None
     try:
-        from picgen.eval.aesthetic import _load_clip_aesthetic
+        bundle = _load_clip_aesthetic(weights_dir)
+        if bundle is None:
+            return None
+        rgb = _as_pil_rgb(image)
+        features = image_features
+        if features is None:
+            features = encode_clip_image_features(rgb, weights_dir=weights_dir, bundle=bundle)
+        text_features = encode_clip_text_features(prompt, weights_dir=weights_dir, bundle=bundle)
+        return clip_alignment_from_features(features, text_features)
     except Exception:
+        LOGGER.warning("CLIP alignment failed; falling back to proxy", exc_info=True)
         return None
-    bundle = _load_clip_aesthetic(weights_dir)
-    if bundle is None:
-        return None
-    torch = bundle["torch"]
-    processor = bundle["processor"]
-    clip_model = bundle["clip_model"]
-    rgb = _as_pil_rgb(image)
-    try:
-        inputs = processor(text=[prompt], images=rgb, return_tensors="pt", padding=True)
-        pixel_values = inputs["pixel_values"] if hasattr(inputs, "__getitem__") else inputs.pixel_values
-        text_kwargs = {}
-        for key in ("input_ids", "attention_mask"):
-            if hasattr(inputs, "__getitem__"):
-                try:
-                    text_kwargs[key] = inputs[key]
-                except Exception:
-                    continue
-            elif hasattr(inputs, key):
-                text_kwargs[key] = getattr(inputs, key)
-        inference = getattr(torch, "inference_mode", None) or torch.no_grad
-        with inference():
-            image_features = l2_normalize_features(
-                extract_clip_feature_tensor(clip_model.get_image_features(pixel_values=pixel_values))
-            )
-            text_features = l2_normalize_features(
-                extract_clip_feature_tensor(clip_model.get_text_features(**text_kwargs))
-            )
-            similarity = (image_features * text_features).sum(dim=-1)
-            raw = similarity.reshape(-1)[0]
-            cosine = float(raw.item() if hasattr(raw, "item") else raw)
-        return round(_clip01((cosine + 1.0) / 2.0), 6)
-    except Exception:
-        return None
-    finally:
-        try:
-            del inputs
-        except Exception:
-            pass
 
 
 def _proxy_alignment_score(
@@ -667,6 +644,35 @@ def _render_svg_image(svg: str) -> Image.Image | None:
         return None
 
 
+def _failed_view_metrics(
+    *,
+    svg_text: str,
+    description: str,
+    item_id: str,
+    apply_preprocess: bool,
+    fail_reason: str,
+    constraints_ok: bool,
+) -> dict[str, Any]:
+    return {
+        "id": item_id,
+        "description": description,
+        "constraints_ok": constraints_ok,
+        "aesthetic": 0.0,
+        "ocr_penalty": 0.0,
+        "ocr_chars": 0,
+        "vqa": 0.0,
+        "vqa_adjusted": 0.0,
+        "final": 0.0,
+        "aesthetic_source": "none",
+        "ocr_source": "none",
+        "vqa_source": "none",
+        "fail_reason": fail_reason,
+        "svg_bytes": len(svg_text.encode("utf-8")),
+        "apply_preprocess": bool(apply_preprocess),
+        "rerank_backend": "clip_heuristic",
+    }
+
+
 def score_generation_view(
     svg: str,
     *,
@@ -675,6 +681,8 @@ def score_generation_view(
     item_id: str = "",
     weights_dir: str | None = None,
     apply_preprocess: bool = False,
+    rendered_image: Image.Image | None = None,
+    image_features: Any | None = None,
 ) -> dict[str, Any]:
     """Score one rendered view with CLIP / proxy metrics and heuristic OCR.
 
@@ -684,72 +692,69 @@ def score_generation_view(
     svg_text = "" if svg is None else str(svg)
     checker = SVGConstraints()
     if not checker.is_valid(svg_text):
-        return {
-            "id": item_id,
-            "description": description,
-            "constraints_ok": False,
-            "aesthetic": 0.0,
-            "ocr_penalty": 0.0,
-            "ocr_chars": 0,
-            "vqa": 0.0,
-            "vqa_adjusted": 0.0,
-            "final": 0.0,
-            "aesthetic_source": "none",
-            "ocr_source": "none",
-            "vqa_source": "none",
-            "fail_reason": "invalid_svg",
-            "svg_bytes": len(svg_text.encode("utf-8")),
-            "apply_preprocess": bool(apply_preprocess),
-            "rerank_backend": "clip_heuristic",
-        }
+        return _failed_view_metrics(
+            svg_text=svg_text,
+            description=description,
+            item_id=item_id,
+            apply_preprocess=apply_preprocess,
+            fail_reason="invalid_svg",
+            constraints_ok=False,
+        )
 
-    image = _render_svg_image(svg_text)
+    image = rendered_image if rendered_image is not None else _render_svg_image(svg_text)
     if image is None:
-        return {
-            "id": item_id,
-            "description": description,
-            "constraints_ok": True,
-            "aesthetic": 0.0,
-            "ocr_penalty": 0.0,
-            "ocr_chars": 0,
-            "vqa": 0.0,
-            "vqa_adjusted": 0.0,
-            "final": 0.0,
-            "aesthetic_source": "none",
-            "ocr_source": "none",
-            "vqa_source": "none",
-            "fail_reason": "render_failed",
-            "svg_bytes": len(svg_text.encode("utf-8")),
-            "apply_preprocess": bool(apply_preprocess),
-            "rerank_backend": "clip_heuristic",
-        }
+        return _failed_view_metrics(
+            svg_text=svg_text,
+            description=description,
+            item_id=item_id,
+            apply_preprocess=apply_preprocess,
+            fail_reason="render_failed",
+            constraints_ok=True,
+        )
 
     if apply_preprocess:
         try:
             image = preprocess_image(image)
         except Exception as exc:  # noqa: BLE001
-            return {
-                "id": item_id,
-                "description": description,
-                "constraints_ok": True,
-                "aesthetic": 0.0,
-                "ocr_penalty": 0.0,
-                "ocr_chars": 0,
-                "vqa": 0.0,
-                "vqa_adjusted": 0.0,
-                "final": 0.0,
-                "aesthetic_source": "none",
-                "ocr_source": "none",
-                "vqa_source": "none",
-                "fail_reason": f"preprocess_failed:{exc}",
-                "svg_bytes": len(svg_text.encode("utf-8")),
-                "apply_preprocess": True,
-                "rerank_backend": "clip_heuristic",
-            }
+            return _failed_view_metrics(
+                svg_text=svg_text,
+                description=description,
+                item_id=item_id,
+                apply_preprocess=True,
+                fail_reason=f"preprocess_failed:{exc}",
+                constraints_ok=True,
+            )
 
-    aesthetic = score_aesthetic(image, weights_dir=weights_dir)
+    features = image_features
+    bundle = None
+    try:
+        bundle = _load_clip_aesthetic(weights_dir)
+    except Exception:
+        bundle = None
+    if features is None and bundle is not None:
+        try:
+            features = encode_clip_image_features(image, weights_dir=weights_dir, bundle=bundle)
+        except Exception:
+            LOGGER.warning("CLIP image encoding failed; falling back to proxy", exc_info=True)
+            features = None
+
+    if features is not None:
+        model_score = aesthetic_score_from_image_features(
+            features, weights_dir=weights_dir, bundle=bundle
+        )
+        if model_score is not None:
+            aesthetic = {"score": model_score, "source": "clip", "missing_models": []}
+        else:
+            aesthetic = score_aesthetic(image, weights_dir=weights_dir)
+    else:
+        aesthetic = score_aesthetic(image, weights_dir=weights_dir)
     ocr = heuristic_detect_text(image)
-    clip_alignment = clip_text_image_alignment(image, description, weights_dir=weights_dir)
+    clip_alignment = clip_text_image_alignment(
+        image,
+        description,
+        weights_dir=weights_dir,
+        image_features=features,
+    )
     if clip_alignment is None:
         alignment = _proxy_alignment_score(image, description, questions, item_id)
         alignment_source = "proxy"
@@ -876,6 +881,8 @@ def score_generation_candidate(
             weights_dir=weights_dir,
             apply_preprocess=False,
         )
+    svg_text = "" if svg is None else str(svg)
+    rendered = _render_svg_image(svg_text) if SVGConstraints().is_valid(svg_text) else None
     raw = score_generation_view(
         svg,
         description=description,
@@ -883,13 +890,36 @@ def score_generation_candidate(
         item_id=item_id,
         weights_dir=weights_dir,
         apply_preprocess=False,
+        rendered_image=rendered,
     )
-    preprocessed = score_generation_view(
-        svg,
-        description=description,
-        questions=questions,
-        item_id=item_id,
-        weights_dir=weights_dir,
-        apply_preprocess=True,
-    )
-    return blend_rerank_views(raw, preprocessed)
+    preprocessed_image = None
+    if rendered is not None:
+        try:
+            preprocessed_image = preprocess_image(rendered)
+        except Exception:
+            preprocessed_image = None
+    if rendered is not None and preprocessed_image is not None:
+        preprocessed = score_generation_view(
+            svg,
+            description=description,
+            questions=questions,
+            item_id=item_id,
+            weights_dir=weights_dir,
+            apply_preprocess=False,
+            rendered_image=preprocessed_image,
+        )
+        preprocessed["apply_preprocess"] = True
+    else:
+        preprocessed = score_generation_view(
+            svg,
+            description=description,
+            questions=questions,
+            item_id=item_id,
+            weights_dir=weights_dir,
+            apply_preprocess=True,
+            rendered_image=rendered,
+        )
+    blended = blend_rerank_views(raw, preprocessed)
+    if raw.get("fail_reason") or preprocessed.get("fail_reason"):
+        blended["fail_reason"] = raw.get("fail_reason") or preprocessed.get("fail_reason")
+    return blended

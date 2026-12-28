@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from lxml import etree
 
 from picgen.svg.constraints import SVGConstraints, ValidationError
@@ -14,7 +16,10 @@ _XLINK_NS = "http://www.w3.org/1999/xlink"
 def _local_name(tag: str) -> str:
     if not isinstance(tag, str):
         return ""
-    return tag.split("}")[-1]
+    name = tag.split("}")[-1]
+    if ":" in name:
+        name = name.split(":")[-1]
+    return name
 
 
 def _clean_attrib(element: etree._Element, allowed: set[str], common: set[str]) -> None:
@@ -29,6 +34,38 @@ def _clean_attrib(element: etree._Element, allowed: set[str], common: set[str]) 
         embedded = "data:" in lowered or ";base64" in lowered
         if disallowed_attr or bad_href or embedded:
             del element.attrib[attr]
+
+
+def _rewrite_unprefixed_svg(root: etree._Element) -> None:
+    """Rewrite Clark-notation / prefixed tags to unprefixed SVG local names."""
+
+    def _rewrite(element: etree._Element) -> None:
+        if not isinstance(element.tag, str):
+            return
+        element.tag = _local_name(element.tag)
+        rewritten: dict[str, str] = {}
+        for attr, value in list(element.attrib.items()):
+            local = _local_name(attr)
+            if local in {"xmlns", "xmlns:xlink"} or attr.startswith("xmlns") or local.startswith("xmlns"):
+                continue
+            rewritten[local] = value
+        element.attrib.clear()
+        element.attrib.update(rewritten)
+        for child in list(element):
+            _rewrite(child)
+
+    _rewrite(root)
+    cleanup = getattr(etree, "cleanup_namespaces", None)
+    if callable(cleanup):
+        try:
+            cleanup(root)
+        except Exception:
+            pass
+
+
+def _strip_namespace_prefixes(svg_code: str) -> str:
+    """Turn ``<ns0:svg>`` / ``</ns0:rect>`` into unprefixed SVG markup."""
+    return re.sub(r"(</?)([A-Za-z_][\w.-]*):", r"\1", svg_code)
 
 
 def sanitize_svg(svg_code: str, constraints: SVGConstraints | None = None) -> str:
@@ -61,10 +98,18 @@ def sanitize_svg(svg_code: str, constraints: SVGConstraints | None = None) -> st
             if parent is not None:
                 parent.remove(element)
 
+    _rewrite_unprefixed_svg(root)
     # Drop unused namespace declarations that some parsers keep as attributes.
     cleaned = etree.tostring(root, encoding="unicode")
-    if not cleaned.strip().startswith("<svg"):
-        cleaned = cleaned[cleaned.find("<svg") :] if "<svg" in cleaned else cleaned
+    cleaned = _strip_namespace_prefixes(cleaned)
+    stripped = cleaned.strip()
+    if not stripped.startswith("<svg"):
+        match = re.search(r"<svg[\s>]", stripped)
+        cleaned = stripped[match.start() :] if match else stripped
+        stripped = cleaned.strip()
+    open_tag = stripped.split(">", 1)[0]
+    if "xmlns=" not in open_tag:
+        cleaned = stripped.replace("<svg", f'<svg xmlns="{_SVG_NS}"', 1)
 
     try:
         constraints.validate_svg(cleaned)

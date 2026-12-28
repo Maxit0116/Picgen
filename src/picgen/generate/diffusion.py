@@ -343,6 +343,19 @@ def resolve_sampling_params(
     return resolved_resolution, resolved_steps, resolved_guidance
 
 
+def _from_pretrained_with_dtype(pipeline_cls: Any, model_dir: str, load_kwargs: dict[str, Any]) -> Any:
+    """Load with ``torch_dtype`` first so older diffusers keep fp16 weights."""
+    try:
+        return pipeline_cls.from_pretrained(model_dir, **load_kwargs)
+    except TypeError:
+        if "torch_dtype" not in load_kwargs:
+            raise
+        retry_kwargs = dict(load_kwargs)
+        retry_kwargs["dtype"] = retry_kwargs.pop("torch_dtype")
+        LOGGER.debug("Retrying diffusion from_pretrained with dtype= instead of torch_dtype=")
+        return pipeline_cls.from_pretrained(model_dir, **retry_kwargs)
+
+
 def _require_ml_deps() -> tuple[Any, Any]:
     try:
         import torch
@@ -441,7 +454,56 @@ def stabilize_vae_dtype(
     return _module_dtype(vae)
 
 
-def enable_memory_optimizations(pipe: Any) -> list[str]:
+def cuda_total_vram_bytes(torch_module: Any | None = None) -> int | None:
+    """Return CUDA device 0 total memory in bytes, or None when CUDA is unavailable."""
+    module = torch_module
+    if module is None:
+        try:
+            import torch as module
+        except ImportError:
+            return None
+    cuda = getattr(module, "cuda", None)
+    if cuda is None:
+        return None
+    is_available = getattr(cuda, "is_available", None)
+    try:
+        if not callable(is_available) or not is_available():
+            return None
+        getter = getattr(cuda, "get_device_properties", None)
+        if not callable(getter):
+            return None
+        props = getter(0)
+        total = getattr(props, "total_memory", None)
+        return None if total is None else int(total)
+    except Exception:
+        LOGGER.debug("CUDA VRAM query failed", exc_info=True)
+        return None
+
+
+def _should_skip_attention_slicing(
+    pipe: Any,
+    *,
+    model_name: str | None = None,
+    torch_module: Any | None = None,
+) -> bool:
+    name = str(model_name or getattr(pipe, "model_name", "") or "").lower()
+    class_name = type(pipe).__name__.lower() if pipe is not None else ""
+    is_sd_turbo = ("sd-turbo" in name or name in {"sd_turbo", "sdturbo"}) and "sdxl" not in name
+    if not is_sd_turbo and "sd-turbo" not in class_name:
+        # Fake pipes used in unit tests have no model name; keep slicing enabled.
+        if model_name is None:
+            return False
+        return False
+    vram = cuda_total_vram_bytes(torch_module)
+    return vram is not None and vram >= 8 * 1024**3
+
+
+def enable_memory_optimizations(
+    pipe: Any,
+    *,
+    model_name: str | None = None,
+    torch_module: Any | None = None,
+) -> list[str]:
     """Turn on attention slicing and VAE slicing/tiling when the pipeline supports them."""
     enabled: list[str] = []
 
@@ -462,7 +524,8 @@ def enable_memory_optimizations(pipe: Any) -> list[str]:
             return
         enabled.append(method_name)
 
-    _try_call(pipe, "enable_attention_slicing")
+    if not _should_skip_attention_slicing(pipe, model_name=model_name, torch_module=torch_module):
+        _try_call(pipe, "enable_attention_slicing")
     _try_call(pipe, "enable_vae_slicing")
     _try_call(pipe, "enable_vae_tiling")
     vae = getattr(pipe, "vae", None)
@@ -596,8 +659,6 @@ class DiffusionBackend:
             cleanup_cuda_memory(self._torch)
             self._stabilize_loaded_vae()
             raise
-        finally:
-            cleanup_cuda_memory(self._torch)
         return images
 
     def release(self) -> None:
@@ -649,13 +710,13 @@ class DiffusionBackend:
         dtype = self._pipeline_dtype()
         load_kwargs: dict[str, Any] = {
             "local_files_only": True,
-            "dtype": dtype,
+            "torch_dtype": dtype,
         }
         variant = detect_weight_variant(self.model_dir)
         if variant:
             load_kwargs["variant"] = variant
         try:
-            pipe = self._pipeline_cls.from_pretrained(str(self.model_dir), **load_kwargs)
+            pipe = _from_pretrained_with_dtype(self._pipeline_cls, str(self.model_dir), load_kwargs)
         except Exception as exc:
             raise RuntimeError(
                 f"Failed to load local diffusion weights from {self.model_dir}. "
@@ -667,7 +728,7 @@ class DiffusionBackend:
             pipe.set_progress_bar_config(disable=True)
         if getattr(pipe, "safety_checker", None) is not None:
             pipe.safety_checker = None
-        enable_memory_optimizations(pipe)
+        enable_memory_optimizations(pipe, model_name=self.model_name, torch_module=torch)
         self._pipe = pipe
         self._cpu_offload_enabled = False
         self._stabilize_loaded_vae()

@@ -9,6 +9,8 @@ def _clear_eval_model_caches() -> None:
     from picgen.eval import aesthetic, ocr, vqa
 
     aesthetic._MODEL_CACHE.clear()
+    aesthetic._MISSING_CACHE.clear()
+    aesthetic._TEXT_FEATURE_CACHE.clear()
     ocr._OCR_CACHE.clear()
     vqa._VQA_CACHE.clear()
 

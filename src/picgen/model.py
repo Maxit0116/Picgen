@@ -19,7 +19,11 @@ from picgen.generate.llm_svg import (
 from picgen.generate.prompts import classify_category
 from picgen.postprocess.metric_opt import MetricOptConfig
 from picgen.runtime.offline import enable_offline_mode, resolve_weights_dir
-from picgen.runtime.timeout import run_with_timeout
+from picgen.runtime.timeout import (
+    TIMEOUT_STATUS_OK,
+    TIMEOUT_STATUS_TIMEOUT,
+    run_with_timeout_status,
+)
 from picgen.svg.constraints import SVGConstraints
 from picgen.svg.fallback import DEFAULT_SVG
 from picgen.svg.sanitize import ensure_valid_svg
@@ -48,6 +52,8 @@ _DIFFUSION_BACKEND_KEYS = {
     "resolution",
     "steps",
     "guidance_scale",
+    "text_risk_penalty",
+    "text_risk_penalty_strength",
 }
 
 
@@ -142,11 +148,21 @@ class _VtracerDiffusionAdapter:
         if callable(cancel):
             cancel()
 
-    def best_completed_svg(self) -> str | None:
+    def best_completed_svg(self, run_id: Any | None = None) -> str | None:
         getter = getattr(self._inner, "best_completed_svg", None)
         if not callable(getter):
             return None
-        return getter()
+        try:
+            return getter(run_id=run_id)
+        except TypeError:
+            return getter()
+
+    def begin_predict_run(self, run_id: Any) -> None:
+        starter = getattr(self._inner, "begin_predict_run", None)
+        if callable(starter):
+            starter(run_id)
+        else:
+            setattr(self._inner, "_pending_run_id", run_id)
 
     def release(self) -> None:
         _release_object(self._inner)
@@ -216,11 +232,21 @@ class _HybridLLMSVGAdapter:
         if callable(cancel):
             cancel()
 
-    def best_completed_svg(self) -> str | None:
+    def best_completed_svg(self, run_id: Any | None = None) -> str | None:
         getter = getattr(self._inner, "best_completed_svg", None)
         if not callable(getter):
             return None
-        return getter()
+        try:
+            return getter(run_id=run_id)
+        except TypeError:
+            return getter()
+
+    def begin_predict_run(self, run_id: Any) -> None:
+        starter = getattr(self._inner, "begin_predict_run", None)
+        if callable(starter):
+            starter(run_id)
+        else:
+            setattr(self._inner, "_pending_run_id", run_id)
 
     def release(self) -> None:
         _release_object(self._inner)
@@ -502,6 +528,9 @@ class Model:
         self.last_fallback_reason = ""
         self.last_hybrid = None
 
+        run_id = f"predict-{time.time_ns()}"
+        self._begin_backend_run(run_id)
+
         def _run() -> str:
             svg = self._call_backend(prompt, active_questions)
             return ensure_valid_svg(svg)
@@ -511,20 +540,24 @@ class Model:
                 # Cold-load PaliGemma 2 10B outside the per-item timer. The
                 # singleton is reused by later generate() / Stage 2 scoring.
                 self.preload_reranker()
-            svg, failed = run_with_timeout(_run, self.timeout_seconds, DEFAULT_SVG)
-            if failed:
+            svg, status = run_with_timeout_status(_run, self.timeout_seconds, DEFAULT_SVG)
+            if status != TIMEOUT_STATUS_OK:
                 fallback = True
                 self._cancel_backend()
-                recovered = self._best_completed_svg()
+                recovered = self._best_completed_svg(run_id)
+                timed_out = status == TIMEOUT_STATUS_TIMEOUT
                 if recovered is not None:
                     svg = recovered
-                    fallback_reason = "timeout_or_error_kept_best_candidate"
+                    fallback_reason = (
+                        "timeout_kept_best_candidate" if timed_out else "error_kept_best_candidate"
+                    )
                     LOGGER.warning(
-                        "predict fallback: using best completed candidate after timeout or error"
+                        "predict fallback: using best completed candidate after %s",
+                        "timeout" if timed_out else "error",
                     )
                 else:
                     svg = DEFAULT_SVG
-                    fallback_reason = "timeout_or_error"
+                    fallback_reason = "timeout" if timed_out else "error"
                     LOGGER.warning(
                         "predict fallback: no completed legal candidate; returning DEFAULT_SVG"
                     )
@@ -535,7 +568,10 @@ class Model:
             LOGGER.exception("predict raised unexpectedly; returning DEFAULT_SVG")
             svg = DEFAULT_SVG
 
-        kept_best = fallback_reason == "timeout_or_error_kept_best_candidate"
+        kept_best = fallback_reason in {
+            "timeout_kept_best_candidate",
+            "error_kept_best_candidate",
+        }
         self.last_fallback = bool((fallback and not kept_best) or svg == DEFAULT_SVG)
         self.last_fallback_reason = fallback_reason or ("default_svg" if svg == DEFAULT_SVG else "ok")
         elapsed = time.perf_counter() - started
@@ -585,12 +621,31 @@ class Model:
             except Exception:
                 LOGGER.exception("failed to cancel in-flight generation")
 
-    def _best_completed_svg(self) -> str | None:
+    def _begin_backend_run(self, run_id: Any) -> None:
+        targets = [self._backend]
+        inner = _unwrap_backend(self._backend)
+        if inner is not self._backend:
+            targets.append(inner)
+        for target in targets:
+            starter = getattr(target, "begin_predict_run", None)
+            if callable(starter):
+                try:
+                    starter(run_id)
+                    continue
+                except Exception:
+                    LOGGER.debug("failed to tag backend run_id", exc_info=True)
+            if target is not None:
+                setattr(target, "_pending_run_id", run_id)
+
+    def _best_completed_svg(self, run_id: Any | None = None) -> str | None:
         getter = getattr(self._backend, "best_completed_svg", None)
         if not callable(getter):
             return None
         try:
-            svg = getter()
+            try:
+                svg = getter(run_id=run_id)
+            except TypeError:
+                svg = getter()
         except Exception:
             LOGGER.exception("failed to read completed candidates")
             return None

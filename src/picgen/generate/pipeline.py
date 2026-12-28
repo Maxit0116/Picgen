@@ -14,7 +14,7 @@ from typing import Any, Iterable
 from pathlib import Path
 
 from picgen.eval.score import score_item
-from picgen.generate.diffusion import DiffusionBackend
+from picgen.generate.diffusion import DiffusionBackend, cleanup_cuda_memory
 from picgen.generate.prompts import classify_category
 from picgen.generate.text_risk import (
     DEFAULT_TEXT_RISK_PENALTY_STRENGTH,
@@ -114,6 +114,19 @@ def _coerce_metric_opt(value: MetricOptConfig | bool | None) -> MetricOptConfig:
     if isinstance(value, MetricOptConfig):
         return value
     raise TypeError("metric_opt must be MetricOptConfig, bool, or None")
+
+
+def _candidate_failed(metrics: dict[str, Any] | None) -> bool:
+    if not isinstance(metrics, dict):
+        return False
+    reason = metrics.get("fail_reason")
+    if reason:
+        return True
+    raw = metrics.get("raw_view") if isinstance(metrics.get("raw_view"), dict) else {}
+    preprocessed = (
+        metrics.get("preprocessed_view") if isinstance(metrics.get("preprocessed_view"), dict) else {}
+    )
+    return bool(raw.get("fail_reason") or preprocessed.get("fail_reason"))
 
 
 def _normalize_vectorizer_name(name: str) -> str:
@@ -430,10 +443,12 @@ def select_stage2_winner(
     description: str,
 ) -> dict[str, Any]:
     """Rank Stage-2 candidates, then apply abstract and VQA recovery."""
-    winner = max(evaluated, key=paligemma_selection_key)
-    winner = recover_abstract_aesthetic_winner(evaluated, winner, description)
-    winner = recover_abstract_near_tie_winner(evaluated, winner, description)
-    winner = recover_vqa_collapse_winner(evaluated, winner)
+    usable = [item for item in evaluated if not _candidate_failed(item) and not _candidate_failed(item.get("metrics"))]
+    pool = usable or evaluated
+    winner = max(pool, key=paligemma_selection_key)
+    winner = recover_abstract_aesthetic_winner(pool, winner, description)
+    winner = recover_abstract_near_tie_winner(pool, winner, description)
+    winner = recover_vqa_collapse_winner(pool, winner)
     return winner
 
 
@@ -637,6 +652,9 @@ class DiffusionSvgBackend:
         self._run_lock = threading.Lock()
         self._cancel = threading.Event()
         self._completed: list[tuple[int, float, int, str]] = []
+        self._run_counter = 0
+        self._active_run_id: Any = None
+        self._pending_run_id: Any = None
         self._constraints = SVGConstraints()
         self.last_metric_stats: list[dict[str, Any]] = []
         self.last_rerank_stats: list[dict[str, Any]] = []
@@ -696,9 +714,15 @@ class DiffusionSvgBackend:
         """Ask an in-flight generate() to stop after the current candidate."""
         self._cancel.set()
 
-    def best_completed_svg(self) -> str | None:
+    def begin_predict_run(self, run_id: Any) -> None:
+        """Tag the next generate() so timeout recovery cannot reuse another prompt."""
+        self._pending_run_id = run_id
+
+    def best_completed_svg(self, run_id: Any | None = None) -> str | None:
         """Return the highest-scoring legal SVG finished so far, if any."""
         with self._lock:
+            if run_id is not None and run_id != self._active_run_id:
+                return None
             if not self._completed:
                 return None
             _tier, _score, _index, svg = max(self._completed, key=lambda item: (item[0], item[1]))
@@ -707,6 +731,12 @@ class DiffusionSvgBackend:
     def generate(self, description: str, questions: list[dict[str, Any]] | None = None) -> str:
         active_questions = self.questions if questions is None else questions
         with self._run_lock:
+            if self._pending_run_id is None:
+                self._run_counter += 1
+                self._active_run_id = self._run_counter
+            else:
+                self._active_run_id = self._pending_run_id
+                self._pending_run_id = None
             self._cancel.clear()
             self._reset_completed()
             self.last_metric_stats = []
@@ -718,86 +748,96 @@ class DiffusionSvgBackend:
             self._scorer_search_roots = [
                 str(root) for root in candidate_weight_roots(self._scorer_weights_dir())
             ]
-            if self.paligemma_rerank:
-                return self._generate_paligemma_two_stage(
-                    description,
-                    active_questions,
-                    started=time.perf_counter(),
-                )
-            best_svg = None
-            best_score = -1.0
-            best_index = -1
-            best_metrics: dict[str, Any] | None = None
-            started = time.perf_counter()
-            stop_reason = ""
-            for index, image in self._iter_candidate_images(description, started=started):
-                if self._cancel.is_set() and best_svg is not None:
-                    LOGGER.info("generation cancelled after candidate=%s", best_index)
-                    stop_reason = "cancelled"
-                    break
-                raster_best = self._process_raster_candidate(
-                    index,
-                    image,
-                    description,
-                    active_questions,
-                )
-                for svg, score, metrics in raster_best:
-                    LOGGER.info(
-                        "candidate=%s vectorizer=%s score=%.4f bytes=%s preprocess=%s",
+            try:
+                if self.paligemma_rerank:
+                    return self._generate_paligemma_two_stage(
+                        description,
+                        active_questions,
+                        started=time.perf_counter(),
+                    )
+                best_svg = None
+                best_score = -1.0
+                best_index = -1
+                best_metrics: dict[str, Any] | None = None
+                started = time.perf_counter()
+                stop_reason = ""
+                for index, image in self._iter_candidate_images(description, started=started):
+                    if self._cancel.is_set() and best_svg is not None:
+                        LOGGER.info("generation cancelled after candidate=%s", best_index)
+                        stop_reason = "cancelled"
+                        break
+                    raster_best = self._process_raster_candidate(
                         index,
-                        metrics.get("vectorizer"),
-                        score,
-                        metrics.get("svg_bytes"),
-                        self.preprocess_aware_rerank,
+                        image,
+                        description,
+                        active_questions,
                     )
-                    if self._constraints.is_valid(svg):
-                        self._record_completed(index, svg, score)
-                    if score > best_score:
-                        best_score = score
-                        best_svg = svg
-                        best_index = index
-                        best_metrics = metrics
-                if self._cancel.is_set():
-                    LOGGER.info("generation cancelled after candidate=%s", index)
-                    stop_reason = "cancelled"
-                    break
-                if self._should_early_stop(best_score, best_svg):
-                    LOGGER.info(
-                        "early stop after candidate=%s score=%.4f threshold=%.4f",
-                        best_index,
-                        best_score,
-                        self.early_stop_score,
-                    )
-                    stop_reason = "early_stop"
-                    break
-                if self._time_budget_exhausted(started) and best_svg is not None:
-                    LOGGER.info(
-                        "time budget exhausted after candidate=%s budget=%.3fs",
-                        best_index,
-                        self.time_budget_seconds,
-                    )
-                    stop_reason = "time_budget"
-                    break
-            if best_svg is None:
-                raise RuntimeError("No valid SVG candidate produced")
-            LOGGER.info(
-                "selected candidate=%s score=%.4f stop=%s",
-                best_index,
-                best_score,
-                stop_reason or "complete",
-            )
-            self._record_rerank_summary(
-                selected_index=best_index,
-                selected_perturbed=False,
-                winner_metrics=best_metrics,
-                candidates_total=len(self.last_rerank_stats),
-                candidates_clean=sum(
-                    1
-                    for item in self.last_rerank_stats
-                    if not ocr_metrics_are_dirty(item)
-                ),
-            )
-            return best_svg
+                    for svg, score, metrics in raster_best:
+                        LOGGER.info(
+                            "candidate=%s vectorizer=%s score=%.4f bytes=%s preprocess=%s",
+                            index,
+                            metrics.get("vectorizer"),
+                            score,
+                            metrics.get("svg_bytes"),
+                            self.preprocess_aware_rerank,
+                        )
+                        if _candidate_failed(metrics):
+                            LOGGER.info(
+                                "skipping failed candidate=%s reason=%s",
+                                index,
+                                metrics.get("fail_reason"),
+                            )
+                            continue
+                        if self._constraints.is_valid(svg):
+                            self._record_completed(index, svg, score)
+                        if score > best_score:
+                            best_score = score
+                            best_svg = svg
+                            best_index = index
+                            best_metrics = metrics
+                    if self._cancel.is_set():
+                        LOGGER.info("generation cancelled after candidate=%s", index)
+                        stop_reason = "cancelled"
+                        break
+                    if self._should_early_stop(best_score, best_svg):
+                        LOGGER.info(
+                            "early stop after candidate=%s score=%.4f threshold=%.4f",
+                            best_index,
+                            best_score,
+                            self.early_stop_score,
+                        )
+                        stop_reason = "early_stop"
+                        break
+                    if self._time_budget_exhausted(started) and best_svg is not None:
+                        LOGGER.info(
+                            "time budget exhausted after candidate=%s budget=%.3fs",
+                            best_index,
+                            self.time_budget_seconds,
+                        )
+                        stop_reason = "time_budget"
+                        break
+                if best_svg is None:
+                    raise RuntimeError("No valid SVG candidate produced")
+                LOGGER.info(
+                    "selected candidate=%s score=%.4f stop=%s",
+                    best_index,
+                    best_score,
+                    stop_reason or "complete",
+                )
+                self._record_rerank_summary(
+                    selected_index=best_index,
+                    selected_perturbed=False,
+                    winner_metrics=best_metrics,
+                    candidates_total=len(self.last_rerank_stats),
+                    candidates_clean=sum(
+                        1
+                        for item in self.last_rerank_stats
+                        if not ocr_metrics_are_dirty(item)
+                    ),
+                )
+                return best_svg
+            finally:
+                cleanup_cuda_memory(getattr(self.diffusion, "_torch", None))
 
     def _process_raster_candidate(
         self,
@@ -989,6 +1029,7 @@ class DiffusionSvgBackend:
         questions: list[dict[str, Any]] | None,
         item_id: str,
         apply_preprocess: bool,
+        rendered_image: Any | None = None,
     ) -> dict[str, Any]:
         if self._score_item_overridden() or self.paligemma_rerank:
             metrics = self._call_score_item(svg, description, questions, item_id, apply_preprocess)
@@ -1000,14 +1041,20 @@ class DiffusionSvgBackend:
             )
             return metrics
         weights_dir = self._scorer_weights_dir()
-        metrics = score_generation_view(
-            svg,
-            description=description,
-            questions=questions,
-            item_id=item_id,
-            weights_dir=weights_dir,
-            apply_preprocess=apply_preprocess,
-        )
+        view_kwargs: dict[str, Any] = {
+            "description": description,
+            "questions": questions,
+            "item_id": item_id,
+            "weights_dir": weights_dir,
+            "apply_preprocess": apply_preprocess,
+        }
+        if rendered_image is not None:
+            view_kwargs["rendered_image"] = rendered_image
+        try:
+            metrics = score_generation_view(svg, **view_kwargs)
+        except TypeError:
+            view_kwargs.pop("rendered_image", None)
+            metrics = score_generation_view(svg, **view_kwargs)
         if isinstance(metrics, dict):
             self._note_ocr_source(metrics.get("ocr_source"))
             if str(metrics.get("aesthetic_source") or "") == "clip" or _clip_bundle_loaded():
@@ -1026,9 +1073,31 @@ class DiffusionSvgBackend:
         # PaliGemma rerank always inspects both official views so OCR hallucinations
         # cannot hide behind --no-preprocess-aware-rerank.
         if self.paligemma_rerank or self.preprocess_aware_rerank:
-            raw = self._score_view(svg, description, questions, item_id, apply_preprocess=False)
-            preprocessed = self._score_view(svg, description, questions, item_id, apply_preprocess=True)
-            return blend_rerank_views(raw, preprocessed)
+            rendered = None
+            if not (self._score_item_overridden() or self.paligemma_rerank):
+                from picgen.postprocess.metric_opt import _render_svg_image
+
+                rendered = _render_svg_image(svg)
+            raw = self._score_view(
+                svg,
+                description,
+                questions,
+                item_id,
+                apply_preprocess=False,
+                rendered_image=rendered,
+            )
+            preprocessed = self._score_view(
+                svg,
+                description,
+                questions,
+                item_id,
+                apply_preprocess=True,
+                rendered_image=rendered,
+            )
+            blended = blend_rerank_views(raw, preprocessed)
+            if raw.get("fail_reason") or preprocessed.get("fail_reason"):
+                blended["fail_reason"] = raw.get("fail_reason") or preprocessed.get("fail_reason")
+            return blended
         return self._score_view(svg, description, questions, item_id, apply_preprocess=False)
 
     def _generate_paligemma_two_stage(
@@ -1181,6 +1250,13 @@ class DiffusionSvgBackend:
                 )
                 svg = self._maybe_metric_opt_svg(index, svg, working_image, description, vectorizer)
                 stage1_metrics = self._stage1_clip_score(svg, description, questions, index, vectorizer)
+                if _candidate_failed(stage1_metrics):
+                    LOGGER.info(
+                        "skipping failed Stage 1 candidate=%s reason=%s",
+                        index,
+                        stage1_metrics.get("fail_reason"),
+                    )
+                    continue
                 stage1_score = combine_rerank_score(
                     stage1_metrics,
                     aesthetic_weight=self.aesthetic_weight,
@@ -1252,6 +1328,13 @@ class DiffusionSvgBackend:
                 stage1_metrics = self._stage1_clip_score(
                     svg, description, questions, offset, vectorizer
                 )
+                if _candidate_failed(stage1_metrics):
+                    LOGGER.info(
+                        "skipping failed OCR-recovery candidate=%s reason=%s",
+                        offset,
+                        stage1_metrics.get("fail_reason"),
+                    )
+                    continue
                 stage1_score = combine_rerank_score(
                     stage1_metrics,
                     aesthetic_weight=self.aesthetic_weight,
@@ -1383,6 +1466,13 @@ class DiffusionSvgBackend:
             if self._cancel.is_set() and evaluated:
                 break
             scored = self._score_paligemma_candidate(candidate, description, questions)
+            if _candidate_failed(scored) or _candidate_failed(scored.get("metrics")):
+                LOGGER.info(
+                    "skipping failed Stage 2 candidate=%s reason=%s",
+                    candidate.get("index"),
+                    scored.get("fail_reason") or (scored.get("metrics") or {}).get("fail_reason"),
+                )
+                continue
             evaluated.append(scored)
         LOGGER.info(
             "stage2 evaluated %s/%s candidates; early_stop=off",
