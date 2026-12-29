@@ -116,8 +116,16 @@ def test_pipeline_generate_without_questions_keeps_existing_signature(monkeypatc
 
 
 def test_timeout_returns_best_completed_candidate(monkeypatch):
-    fake = FakeDiffusion(candidates=2)
-    fake.sleep_after_first = 2.0
+    class SlowFirstThenHang(FakeDiffusion):
+        def generate_candidates(self, description: str):
+            self.calls += 1
+            if self.calls == 1:
+                time.sleep(0.35)
+                return [Image.new("RGB", (32, 32), "#111111")]
+            time.sleep(2.0)
+            return [Image.new("RGB", (32, 32), "#eeeeee")]
+
+    fake = SlowFirstThenHang(candidates=2)
     monkeypatch.setattr("picgen.generate.pipeline.DiffusionBackend", lambda **kwargs: fake)
     monkeypatch.setattr("picgen.generate.pipeline.image_to_svg", _fake_image_to_svg)
     monkeypatch.setattr("picgen.generate.pipeline.score_item", _fake_score)
@@ -131,11 +139,16 @@ def test_timeout_returns_best_completed_candidate(monkeypatch):
     assert elapsed < 1.0
     assert svg == LOW_SVG
     assert svg != DEFAULT_SVG
+    assert fake.calls == 1
 
 
 def test_timeout_without_completed_candidate_returns_default_svg(monkeypatch):
-    fake = FakeDiffusion(candidates=2)
-    fake.fail_first = True
+    class EmptyFirst(FakeDiffusion):
+        def generate_candidates(self, description: str):
+            self.calls += 1
+            return []
+
+    fake = EmptyFirst(candidates=2)
     monkeypatch.setattr("picgen.generate.pipeline.DiffusionBackend", lambda **kwargs: fake)
     monkeypatch.setattr("picgen.generate.pipeline.image_to_svg", _fake_image_to_svg)
     monkeypatch.setattr("picgen.generate.pipeline.score_item", _fake_score)
@@ -155,8 +168,10 @@ def test_timeout_picks_higher_scoring_completed_candidate(monkeypatch):
         def generate_candidates(self, description: str):
             self.calls += 1
             if self.calls == 1:
+                time.sleep(0.12)
                 return [Image.new("RGB", (32, 32), "#111111")]
             if self.calls == 2:
+                time.sleep(0.12)
                 return [Image.new("RGB", (32, 32), "#eeeeee")]
             time.sleep(2.0)
             return [Image.new("RGB", (32, 32), "#eeeeee")]
@@ -166,11 +181,12 @@ def test_timeout_picks_higher_scoring_completed_candidate(monkeypatch):
     monkeypatch.setattr("picgen.generate.pipeline.image_to_svg", _fake_image_to_svg)
     monkeypatch.setattr("picgen.generate.pipeline.score_item", _fake_score)
 
-    model = Model(backend="diffusion", timeout_seconds=0.4, candidates=3)
+    model = Model(backend="diffusion", timeout_seconds=0.2, candidates=3)
     svg = model.predict("a snowy plain")
 
     SVGConstraints().validate_svg(svg)
     assert svg == HIGH_SVG
+    assert fake.calls == 2
 
 
 def test_model_and_cli_default_candidates_match(monkeypatch):

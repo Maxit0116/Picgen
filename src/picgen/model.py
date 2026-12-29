@@ -19,11 +19,7 @@ from picgen.generate.llm_svg import (
 from picgen.generate.prompts import classify_category
 from picgen.postprocess.metric_opt import MetricOptConfig
 from picgen.runtime.offline import enable_offline_mode, resolve_weights_dir
-from picgen.runtime.timeout import (
-    TIMEOUT_STATUS_OK,
-    TIMEOUT_STATUS_TIMEOUT,
-    run_with_timeout_status,
-)
+from picgen.runtime.timeout import Deadline
 from picgen.svg.constraints import SVGConstraints
 from picgen.svg.fallback import DEFAULT_SVG
 from picgen.svg.sanitize import ensure_valid_svg
@@ -523,8 +519,9 @@ class Model:
             kwargs["alignment_weight"] = self.alignment_weight
         if self.ocr_weight is not None:
             kwargs["ocr_penalty_weight"] = self.ocr_weight
-        if self.time_budget_s is not None:
-            kwargs["time_budget_seconds"] = self.time_budget_s
+        budget = self._effective_time_budget()
+        if budget is not None:
+            kwargs["time_budget_seconds"] = budget
         if self.early_stop_score is not None:
             kwargs["early_stop_score"] = self.early_stop_score
         kwargs["paligemma_rerank"] = bool(self.paligemma_rerank)
@@ -553,6 +550,20 @@ class Model:
             return loaded
         raise ValueError(f"Unknown backend: {backend}")
 
+    def _effective_time_budget(self) -> float | None:
+        """Return the cooperative per-prompt budget used by the diffusion pipeline.
+
+        An explicit ``time_budget_s`` always wins so existing callers keep the
+        value they passed. When it is omitted, ``timeout_seconds`` becomes the
+        cooperative deadline for candidate generation.
+        """
+        if self.time_budget_s is not None:
+            return max(0.0, float(self.time_budget_s))
+        timeout = None if self.timeout_seconds is None else float(self.timeout_seconds)
+        if timeout is not None and timeout > 0:
+            return timeout
+        return None
+
     def predict(self, description: str, questions: list[dict[str, Any]] | None = None) -> str:
         started = time.perf_counter()
         prompt = _coerce_description(description)
@@ -566,6 +577,7 @@ class Model:
 
         run_id = f"predict-{time.time_ns()}"
         self._begin_backend_run(run_id)
+        deadline = Deadline(float(self.timeout_seconds))
 
         def _run() -> str:
             generated = self._call_backend(prompt, active_questions)
@@ -573,30 +585,32 @@ class Model:
 
         try:
             try:
-                if self.paligemma_rerank:
-                    # Cold-load PaliGemma 2 10B outside the per-item timer. The
-                    # singleton is reused by later generate() / Stage 2 scoring.
-                    self.preload_reranker()
-                svg, status = run_with_timeout_status(_run, self.timeout_seconds, DEFAULT_SVG)
-                if status != TIMEOUT_STATUS_OK:
+                if self.timeout_seconds <= 0:
                     fallback = True
-                    self._cancel_backend()
-                    recovered = self._best_completed_svg(run_id)
-                    timed_out = status == TIMEOUT_STATUS_TIMEOUT
-                    if recovered is not None:
-                        svg = recovered
-                        fallback_reason = (
-                            "timeout_kept_best_candidate" if timed_out else "error_kept_best_candidate"
-                        )
+                    fallback_reason = "timeout"
+                    LOGGER.warning(
+                        "timeout_seconds=%s is non-positive; returning DEFAULT_SVG",
+                        self.timeout_seconds,
+                    )
+                    svg = DEFAULT_SVG
+                else:
+                    if self.paligemma_rerank:
+                        # Cold-load PaliGemma 2 10B outside generation. The
+                        # singleton is reused by later generate() / Stage 2 scoring.
+                        self.preload_reranker()
+                    # Run CUDA / OpenCV / Cairo on the calling thread. A fresh
+                    # timeout worker per prompt previously overlapped native
+                    # inference after shutdown(wait=False).
+                    svg = _run()
+                    if deadline.expired():
+                        recovered = self._best_completed_svg(run_id)
+                        if recovered is not None:
+                            svg = recovered
+                            fallback = True
+                            fallback_reason = "timeout_kept_best_candidate"
                         LOGGER.warning(
-                            "predict fallback: using best completed candidate after %s",
-                            "timeout" if timed_out else "error",
-                        )
-                    else:
-                        svg = DEFAULT_SVG
-                        fallback_reason = "timeout" if timed_out else "error"
-                        LOGGER.warning(
-                            "predict fallback: no completed legal candidate; returning DEFAULT_SVG"
+                            "predict exceeded timeout_seconds=%.3fs; keeping the finished SVG",
+                            float(self.timeout_seconds),
                         )
                 if not isinstance(svg, str) or not svg:
                     fallback = True
@@ -605,9 +619,17 @@ class Model:
                 svg = ensure_valid_svg(svg)
             except Exception:
                 fallback = True
-                fallback_reason = "predict_exception"
-                LOGGER.exception("predict raised unexpectedly; returning DEFAULT_SVG")
-                svg = DEFAULT_SVG
+                recovered = self._best_completed_svg(run_id)
+                if recovered is not None:
+                    fallback_reason = "error_kept_best_candidate"
+                    LOGGER.exception(
+                        "predict backend failed; using best completed candidate"
+                    )
+                    svg = recovered
+                else:
+                    fallback_reason = "error"
+                    LOGGER.exception("predict raised unexpectedly; returning DEFAULT_SVG")
+                    svg = DEFAULT_SVG
 
             kept_best = fallback_reason in {
                 "timeout_kept_best_candidate",

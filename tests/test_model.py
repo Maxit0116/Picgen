@@ -3,7 +3,6 @@ from __future__ import annotations
 import time
 
 from picgen.model import Model, _DIFFUSION_BACKEND_KEYS
-from picgen.runtime.timeout import run_with_timeout_status
 from picgen.svg.fallback import DEFAULT_SVG
 
 
@@ -83,15 +82,10 @@ def test_predict_preloads_reranker_before_per_item_timeout(monkeypatch):
 
     monkeypatch.setattr("picgen.generate.pipeline.DiffusionSvgBackend", RecordingBackend)
 
-    def tracking_timeout(fn, timeout_seconds, fallback):
-        order.append("timeout")
-        return run_with_timeout_status(fn, timeout_seconds, fallback)
-
-    monkeypatch.setattr("picgen.model.run_with_timeout_status", tracking_timeout)
     model = Model(backend="diffusion", timeout_seconds=0.15, paligemma_rerank=True)
     svg = model.predict("a red circle")
 
-    assert order == ["preload", "timeout", "generate"]
+    assert order == ["preload", "generate"]
     assert svg == LOW_SVG
     assert svg != DEFAULT_SVG
     assert model.last_fallback is False

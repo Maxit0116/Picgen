@@ -96,7 +96,7 @@ def test_predict_cleanup_runs_on_exception(monkeypatch):
     assert model._backend.cleared == 1
 
 
-def test_predict_cleanup_runs_when_timeout_helper_breaks(monkeypatch):
+def test_predict_cleanup_runs_when_backend_breaks(monkeypatch):
     calls = {"cleanup": 0}
     model = Model(backend="template", timeout_seconds=5)
     original_cleanup = model._cleanup_after_predict
@@ -106,10 +106,10 @@ def test_predict_cleanup_runs_when_timeout_helper_breaks(monkeypatch):
         original_cleanup()
 
     def explode(*_args, **_kwargs):
-        raise ValueError("timeout-helper-broken")
+        raise ValueError("backend-broken")
 
     model._cleanup_after_predict = tracking_cleanup  # type: ignore[method-assign]
-    monkeypatch.setattr("picgen.model.run_with_timeout_status", explode)
+    monkeypatch.setattr(model, "_call_backend", explode)
     svg = model.predict("a purple forest at dusk")
 
     SVGConstraints().validate_svg(svg)
@@ -126,6 +126,7 @@ def test_repeated_predict_does_not_accumulate_prompt_state():
 
     rss_before = _rss_kb()
     fd_before = _fd_count()
+    _thread_count_baseline = _thread_count()
     for index in range(12):
         svg = model.predict(f"a snowy plain variant {index}")
         SVGConstraints().validate_svg(svg)
@@ -135,11 +136,13 @@ def test_repeated_predict_does_not_accumulate_prompt_state():
     gc.collect()
     rss_after = _rss_kb()
     fd_after = _fd_count()
+    threads_after = _thread_count()
     # Template predict should not leak dozens of descriptors or hundreds of MB.
     if fd_before >= 0 and fd_after >= 0:
         assert fd_after <= fd_before + 8
     if rss_before > 0 and rss_after > 0:
         assert rss_after <= rss_before + 80_000
+    assert threads_after <= _thread_count_baseline + 1
 
 
 def test_predict_accepts_empty_unicode_and_bytes_prompts():
@@ -173,3 +176,14 @@ def _fd_count() -> int:
         return len(os.listdir("/proc/self/fd"))
     except OSError:
         return -1
+
+
+def _thread_count() -> int:
+    try:
+        with open("/proc/self/status", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("Threads:"):
+                    return int(line.split()[1])
+    except OSError:
+        return 0
+    return 0
