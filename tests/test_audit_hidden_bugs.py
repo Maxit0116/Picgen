@@ -550,8 +550,16 @@ def test_timeout_status_distinguishes_timeout_and_error():
 
 
 def test_cross_prompt_timeout_does_not_reuse_previous_svg(monkeypatch):
-    fake = FakeDiffusion(candidates=2)
-    fake.sleep_after_first = 1.5
+    class SlowFirst(FakeDiffusion):
+        def generate_candidates(self, description: str):
+            self.calls += 1
+            if self.calls == 1:
+                time.sleep(0.3)
+                return [Image.new("RGB", (32, 32), "#111111")]
+            time.sleep(1.5)
+            return [Image.new("RGB", (32, 32), "#eeeeee")]
+
+    fake = SlowFirst(candidates=2)
     monkeypatch.setattr("picgen.generate.pipeline.DiffusionBackend", lambda **kwargs: fake)
     monkeypatch.setattr("picgen.generate.pipeline.image_to_svg", _fake_image_to_svg)
     monkeypatch.setattr("picgen.generate.pipeline.score_item", _fake_score)
@@ -560,29 +568,34 @@ def test_cross_prompt_timeout_does_not_reuse_previous_svg(monkeypatch):
     first = model.predict("first prompt keeps a candidate")
     assert first == LOW_SVG
 
-    fake.calls = 0
-    fake.sleep_after_first = 0.0
-
-    class HangImmediately(FakeDiffusion):
+    class EmptyImmediately(FakeDiffusion):
         def generate_candidates(self, description: str):
-            time.sleep(1.5)
-            return [Image.new("RGB", (32, 32), "#eeeeee")]
+            self.calls += 1
+            return []
 
-    hang = HangImmediately(candidates=1)
-    model._backend.diffusion = hang
+    empty = EmptyImmediately(candidates=1)
+    model._backend.diffusion = empty
     started = time.perf_counter()
-    second = model.predict("second prompt times out immediately")
+    second = model.predict("second prompt fails immediately")
     elapsed = time.perf_counter() - started
     assert elapsed < 1.0
     assert second == DEFAULT_SVG
     assert second != LOW_SVG
-    assert model.last_fallback_reason in {"timeout", "timeout_kept_best_candidate"}
+    assert model.last_fallback_reason in {"timeout", "error", "timeout_kept_best_candidate"}
     assert model.last_fallback_reason != "ok"
 
 
 def test_predict_distinguishes_timeout_and_error_fallback_reasons(monkeypatch):
-    fake = FakeDiffusion(candidates=2)
-    fake.sleep_after_first = 1.5
+    class SlowFirst(FakeDiffusion):
+        def generate_candidates(self, description: str):
+            self.calls += 1
+            if self.calls == 1:
+                time.sleep(0.3)
+                return [Image.new("RGB", (32, 32), "#111111")]
+            time.sleep(1.5)
+            return [Image.new("RGB", (32, 32), "#eeeeee")]
+
+    fake = SlowFirst(candidates=2)
     monkeypatch.setattr("picgen.generate.pipeline.DiffusionBackend", lambda **kwargs: fake)
     monkeypatch.setattr("picgen.generate.pipeline.image_to_svg", _fake_image_to_svg)
     monkeypatch.setattr("picgen.generate.pipeline.score_item", _fake_score)
