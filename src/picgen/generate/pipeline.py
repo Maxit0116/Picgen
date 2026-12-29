@@ -538,6 +538,16 @@ def _paligemma_bundle_loaded(bundle: Any) -> bool:
     return isinstance(bundle, dict) and bundle.get("model") is not None
 
 
+def _close_pil_image(image: Any) -> None:
+    closer = getattr(image, "close", None)
+    if not callable(closer):
+        return
+    try:
+        closer()
+    except Exception:
+        LOGGER.debug("failed to close raster image", exc_info=True)
+
+
 def _clip_bundle_loaded() -> bool:
     try:
         from picgen.eval.aesthetic import _MODEL_CACHE
@@ -714,6 +724,10 @@ class DiffusionSvgBackend:
         """Ask an in-flight generate() to stop after the current candidate."""
         self._cancel.set()
 
+    def clear_prompt_state(self) -> None:
+        """Drop per-prompt completed SVGs so a long predict loop cannot retain them."""
+        self._reset_completed()
+
     def begin_predict_run(self, run_id: Any) -> None:
         """Tag the next generate() so timeout recovery cannot reuse another prompt."""
         self._pending_run_id = run_id
@@ -762,60 +776,63 @@ class DiffusionSvgBackend:
                 started = time.perf_counter()
                 stop_reason = ""
                 for index, image in self._iter_candidate_images(description, started=started):
-                    if self._cancel.is_set() and best_svg is not None:
-                        LOGGER.info("generation cancelled after candidate=%s", best_index)
-                        stop_reason = "cancelled"
-                        break
-                    raster_best = self._process_raster_candidate(
-                        index,
-                        image,
-                        description,
-                        active_questions,
-                    )
-                    for svg, score, metrics in raster_best:
-                        LOGGER.info(
-                            "candidate=%s vectorizer=%s score=%.4f bytes=%s preprocess=%s",
+                    try:
+                        if self._cancel.is_set() and best_svg is not None:
+                            LOGGER.info("generation cancelled after candidate=%s", best_index)
+                            stop_reason = "cancelled"
+                            break
+                        raster_best = self._process_raster_candidate(
                             index,
-                            metrics.get("vectorizer"),
-                            score,
-                            metrics.get("svg_bytes"),
-                            self.preprocess_aware_rerank,
+                            image,
+                            description,
+                            active_questions,
                         )
-                        if _candidate_failed(metrics):
+                        for svg, score, metrics in raster_best:
                             LOGGER.info(
-                                "skipping failed candidate=%s reason=%s",
+                                "candidate=%s vectorizer=%s score=%.4f bytes=%s preprocess=%s",
                                 index,
-                                metrics.get("fail_reason"),
+                                metrics.get("vectorizer"),
+                                score,
+                                metrics.get("svg_bytes"),
+                                self.preprocess_aware_rerank,
                             )
-                            continue
-                        if self._constraints.is_valid(svg):
-                            self._record_completed(index, svg, score)
-                        if score > best_score:
-                            best_score = score
-                            best_svg = svg
-                            best_index = index
-                            best_metrics = metrics
-                    if self._cancel.is_set():
-                        LOGGER.info("generation cancelled after candidate=%s", index)
-                        stop_reason = "cancelled"
-                        break
-                    if self._should_early_stop(best_score, best_svg):
-                        LOGGER.info(
-                            "early stop after candidate=%s score=%.4f threshold=%.4f",
-                            best_index,
-                            best_score,
-                            self.early_stop_score,
-                        )
-                        stop_reason = "early_stop"
-                        break
-                    if self._time_budget_exhausted(started) and best_svg is not None:
-                        LOGGER.info(
-                            "time budget exhausted after candidate=%s budget=%.3fs",
-                            best_index,
-                            self.time_budget_seconds,
-                        )
-                        stop_reason = "time_budget"
-                        break
+                            if _candidate_failed(metrics):
+                                LOGGER.info(
+                                    "skipping failed candidate=%s reason=%s",
+                                    index,
+                                    metrics.get("fail_reason"),
+                                )
+                                continue
+                            if self._constraints.is_valid(svg):
+                                self._record_completed(index, svg, score)
+                            if score > best_score:
+                                best_score = score
+                                best_svg = svg
+                                best_index = index
+                                best_metrics = metrics
+                        if self._cancel.is_set():
+                            LOGGER.info("generation cancelled after candidate=%s", index)
+                            stop_reason = "cancelled"
+                            break
+                        if self._should_early_stop(best_score, best_svg):
+                            LOGGER.info(
+                                "early stop after candidate=%s score=%.4f threshold=%.4f",
+                                best_index,
+                                best_score,
+                                self.early_stop_score,
+                            )
+                            stop_reason = "early_stop"
+                            break
+                        if self._time_budget_exhausted(started) and best_svg is not None:
+                            LOGGER.info(
+                                "time budget exhausted after candidate=%s budget=%.3fs",
+                                best_index,
+                                self.time_budget_seconds,
+                            )
+                            stop_reason = "time_budget"
+                            break
+                    finally:
+                        _close_pil_image(image)
                 if best_svg is None:
                     raise RuntimeError("No valid SVG candidate produced")
                 LOGGER.info(

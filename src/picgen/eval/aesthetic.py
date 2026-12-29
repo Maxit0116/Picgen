@@ -34,6 +34,11 @@ CLIP_DIR_NAMES = (
 _MODEL_CACHE: dict[str, Any] = {}
 _MISSING_CACHE: dict[str, list[str]] = {}
 _TEXT_FEATURE_CACHE: dict[tuple[str, str], Any] = {}
+
+
+def clear_text_feature_cache() -> None:
+    """Drop cached CLIP text embeddings so a long predict loop cannot retain them."""
+    _TEXT_FEATURE_CACHE.clear()
 _AESTHETIC_SCAN_MAX_DEPTH = 3
 _AESTHETIC_SCAN_MAX_FILES = 256
 _HUGE_WEIGHT_ROOTS = {Path("/kaggle/input")}
@@ -589,6 +594,12 @@ def encode_clip_text_features(
         text_features = l2_normalize_features(
             extract_clip_feature_tensor(clip_model.get_text_features(**text_kwargs))
         )
+    detach = getattr(text_features, "detach", None)
+    if callable(detach):
+        try:
+            text_features = detach()
+        except Exception:
+            LOGGER.debug("CLIP text feature detach skipped", exc_info=True)
     _TEXT_FEATURE_CACHE[cache_key] = text_features
     return text_features
 
