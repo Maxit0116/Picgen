@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""Long-loop Model.predict() memory / VRAM stress test.
+
+Runs N consecutive predictions with the Version 7 Kaggle Package config and
+records per-prompt telemetry. This script never writes submission.csv or
+submission.parquet and never submits to Kaggle.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from picgen.model import Model
+from picgen.runtime.offline import enable_offline_mode
+from picgen.svg.constraints import SVGConstraints
+
+# Exact Version 7 package wrapper defaults.
+VERSION7_CONFIG: dict[str, Any] = {
+    "backend": "diffusion",
+    "timeout_seconds": 240.0,
+    "time_budget_s": 50.0,
+    "vectorizer": "opencv",
+    "paligemma_rerank": False,
+    "preprocess_aware_rerank": True,
+    "candidates": 4,
+}
+
+FORBIDDEN_SUBMISSION_NAMES = {
+    "submission.csv",
+    "submission.parquet",
+}
+
+STRESS_PROMPTS: tuple[str, ...] = (
+    "a purple forest at dusk",
+    "a lighthouse overlooking the ocean",
+    "gray wool coat with a faux fur collar",
+    "crimson rectangles forming a chaotic grid",
+    "a snowy plain",
+    "black and white checkered pants",
+    "a starlit night over snow-covered peaks",
+    "khaki triangles and azure crescents",
+    "a maroon dodecahedron interwoven with teal threads",
+    "orange corduroy overalls",
+    "",
+    "   ",
+    "a red circle",
+    "日本語の森と夕焼けの灯台",
+    "emoji prompt 🌲🌅 with a tiny cabin",
+    "special chars: <svg> & \"quotes\" 'apostrophes' / \\ | ~ `",
+    "tabs\tand\nnewlines in a lakeside village at dawn",
+    (
+        "a highly detailed panoramic landscape of a misty alpine valley at sunrise "
+        "with layered pine forests, a winding turquoise river, distant snow peaks, "
+        "wildflower meadows, wooden fences, and soft atmospheric perspective across "
+        "the entire horizon under a pale gold sky with scattered cirrus clouds"
+    ),
+    (
+        "fashion editorial of a tailored navy wool coat with oversized lapels, "
+        "brushed silver buttons, a cream silk scarf, leather gloves, and a structured "
+        "handbag standing on a rain-slick city sidewalk with reflected neon lights "
+        "and long evening shadows stretching across the pavement"
+    ),
+    "a" * 400,
+)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run consecutive Model.predict() calls and record RAM/VRAM/FD telemetry. "
+            "Never writes a Kaggle submission file."
+        )
+    )
+    parser.add_argument("--prompts", type=int, default=100, help="Number of consecutive predict() calls")
+    parser.add_argument(
+        "--output",
+        default="outputs/stress_test_report.json",
+        help="JSON summary report path (must not be submission.csv or submission.parquet)",
+    )
+    parser.add_argument(
+        "--backend",
+        default=VERSION7_CONFIG["backend"],
+        choices=["diffusion", "template", "auto"],
+        help="Generation backend. Default matches Version 7 (diffusion).",
+    )
+    parser.add_argument("--weights-dir", default=None, help="Optional local weights root")
+    parser.add_argument("--timeout", type=float, default=VERSION7_CONFIG["timeout_seconds"])
+    parser.add_argument("--time-budget-s", type=float, default=VERSION7_CONFIG["time_budget_s"])
+    parser.add_argument("--candidates", type=int, default=VERSION7_CONFIG["candidates"])
+    parser.add_argument("--vectorizer", default=VERSION7_CONFIG["vectorizer"])
+    parser.add_argument(
+        "--paligemma-rerank",
+        action=argparse.BooleanOptionalAction,
+        default=VERSION7_CONFIG["paligemma_rerank"],
+    )
+    parser.add_argument(
+        "--preprocess-aware-rerank",
+        action=argparse.BooleanOptionalAction,
+        default=VERSION7_CONFIG["preprocess_aware_rerank"],
+    )
+    return parser.parse_args(argv)
+
+
+def _assert_safe_output_path(path: Path) -> None:
+    name = path.name.lower()
+    if name in FORBIDDEN_SUBMISSION_NAMES:
+        raise SystemExit(
+            f"Refusing to write {path}: this stress test never creates a Kaggle submission file."
+        )
+
+
+def _rss_mb() -> float:
+    status = Path("/proc/self/status")
+    if status.is_file():
+        for line in status.read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return float(parts[1]) / 1024.0
+    try:
+        import resource
+
+        usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # Linux reports kilobytes; macOS reports bytes.
+        if sys.platform == "darwin":
+            return float(usage) / (1024.0 * 1024.0)
+        return float(usage) / 1024.0
+    except Exception:
+        return 0.0
+
+
+def _fd_count() -> int:
+    fd_dir = Path("/proc/self/fd")
+    if fd_dir.is_dir():
+        try:
+            return len(list(fd_dir.iterdir()))
+        except OSError:
+            return -1
+    return -1
+
+
+def _tmp_disk_mb() -> dict[str, float]:
+    usage = shutil.disk_usage("/tmp")
+    return {
+        "tmp_total_mb": round(usage.total / (1024.0 * 1024.0), 3),
+        "tmp_used_mb": round(usage.used / (1024.0 * 1024.0), 3),
+        "tmp_free_mb": round(usage.free / (1024.0 * 1024.0), 3),
+    }
+
+
+def _cuda_mb() -> dict[str, float | None]:
+    empty = {
+        "cuda_allocated_mb": None,
+        "cuda_reserved_mb": None,
+        "cuda_max_allocated_mb": None,
+    }
+    try:
+        import torch
+    except ImportError:
+        return empty
+    cuda = getattr(torch, "cuda", None)
+    if cuda is None:
+        return empty
+    try:
+        if not cuda.is_available():
+            return empty
+        return {
+            "cuda_allocated_mb": round(cuda.memory_allocated() / (1024.0 * 1024.0), 3),
+            "cuda_reserved_mb": round(cuda.memory_reserved() / (1024.0 * 1024.0), 3),
+            "cuda_max_allocated_mb": round(cuda.max_memory_allocated() / (1024.0 * 1024.0), 3),
+        }
+    except Exception:
+        return empty
+
+
+def _growth_slope(values: list[float]) -> float:
+    n = len(values)
+    if n < 2:
+        return 0.0
+    xs = list(range(n))
+    mean_x = sum(xs) / n
+    mean_y = sum(values) / n
+    numerator = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, values))
+    denominator = sum((x - mean_x) ** 2 for x in xs)
+    if denominator == 0.0:
+        return 0.0
+    return float(numerator / denominator)
+
+
+def _prompt_for_index(index: int) -> str:
+    return STRESS_PROMPTS[index % len(STRESS_PROMPTS)]
+
+
+def _snapshot() -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "rss_mb": round(_rss_mb(), 3),
+        "fd_count": _fd_count(),
+    }
+    payload.update(_tmp_disk_mb())
+    payload.update(_cuda_mb())
+    return payload
+
+
+def run_stress_test(args: argparse.Namespace) -> dict[str, Any]:
+    enable_offline_mode()
+    output_path = Path(args.output)
+    _assert_safe_output_path(output_path)
+
+    prompts = max(1, int(args.prompts))
+    model_kwargs: dict[str, Any] = {
+        "backend": args.backend,
+        "timeout_seconds": float(args.timeout),
+        "time_budget_s": float(args.time_budget_s),
+        "vectorizer": args.vectorizer,
+        "paligemma_rerank": bool(args.paligemma_rerank),
+        "preprocess_aware_rerank": bool(args.preprocess_aware_rerank),
+        "candidates": int(args.candidates),
+    }
+    if args.weights_dir:
+        model_kwargs["weights_dir"] = args.weights_dir
+
+    print(
+        "stress config: "
+        + ", ".join(f"{key}={value}" for key, value in model_kwargs.items())
+        + f", prompts={prompts}"
+    )
+    init_started = time.perf_counter()
+    model = Model(**model_kwargs)
+    init_seconds = time.perf_counter() - init_started
+    print(f"Model() init finished in {init_seconds:.3f}s backend={model.backend_name}")
+
+    constraints = SVGConstraints()
+    rows: list[dict[str, Any]] = []
+    fallback_count = 0
+    invalid_count = 0
+    rss_series: list[float] = []
+
+    baseline = _snapshot()
+    print(
+        "baseline "
+        f"rss_mb={baseline['rss_mb']} fd={baseline['fd_count']} "
+        f"tmp_used_mb={baseline['tmp_used_mb']} "
+        f"cuda_allocated_mb={baseline['cuda_allocated_mb']}"
+    )
+
+    for index in range(prompts):
+        prompt = _prompt_for_index(index)
+        started = time.perf_counter()
+        svg = model.predict(prompt)
+        latency = time.perf_counter() - started
+        valid = False
+        try:
+            constraints.validate_svg(svg)
+            valid = True
+        except Exception:
+            invalid_count += 1
+        fallback = bool(getattr(model, "last_fallback", False))
+        if fallback:
+            fallback_count += 1
+        snap = _snapshot()
+        rss_series.append(float(snap["rss_mb"]))
+        row = {
+            "index": index + 1,
+            "prompt": prompt,
+            "prompt_chars": len(prompt),
+            "prompt_tokens_approx": len(prompt.split()),
+            "latency_s": round(latency, 4),
+            "svg_bytes": len(svg.encode("utf-8")) if isinstance(svg, str) else 0,
+            "svg_valid": valid,
+            "fallback": fallback,
+            "fallback_reason": getattr(model, "last_fallback_reason", ""),
+            **snap,
+        }
+        rows.append(row)
+        print(
+            f"prompt {index + 1}/{prompts}: {latency:.3f}s "
+            f"rss_mb={snap['rss_mb']} fd={snap['fd_count']} "
+            f"cuda_allocated_mb={snap['cuda_allocated_mb']} "
+            f"cuda_reserved_mb={snap['cuda_reserved_mb']} "
+            f"fallback={fallback} valid={valid} bytes={row['svg_bytes']}"
+        )
+
+    rss_slope = _growth_slope(rss_series)
+    summary = {
+        "prompts": prompts,
+        "init_seconds": round(init_seconds, 4),
+        "backend": model.backend_name,
+        "config": model_kwargs,
+        "fallback_count": fallback_count,
+        "invalid_svg_count": invalid_count,
+        "latency_s_mean": round(sum(row["latency_s"] for row in rows) / len(rows), 4),
+        "latency_s_max": round(max(row["latency_s"] for row in rows), 4),
+        "rss_mb_start": rows[0]["rss_mb"] if rows else baseline["rss_mb"],
+        "rss_mb_end": rows[-1]["rss_mb"] if rows else baseline["rss_mb"],
+        "rss_mb_growth": round((rows[-1]["rss_mb"] - rows[0]["rss_mb"]) if rows else 0.0, 3),
+        "rss_mb_slope_per_prompt": round(rss_slope, 6),
+        "fd_count_start": rows[0]["fd_count"] if rows else baseline["fd_count"],
+        "fd_count_end": rows[-1]["fd_count"] if rows else baseline["fd_count"],
+        "tmp_used_mb_start": baseline["tmp_used_mb"],
+        "tmp_used_mb_end": rows[-1]["tmp_used_mb"] if rows else baseline["tmp_used_mb"],
+        "cuda_allocated_mb_end": rows[-1]["cuda_allocated_mb"] if rows else baseline["cuda_allocated_mb"],
+        "cuda_reserved_mb_end": rows[-1]["cuda_reserved_mb"] if rows else baseline["cuda_reserved_mb"],
+        "cuda_max_allocated_mb_end": (
+            rows[-1]["cuda_max_allocated_mb"] if rows else baseline["cuda_max_allocated_mb"]
+        ),
+        "wrote_submission_file": False,
+    }
+    report = {
+        "baseline": baseline,
+        "summary": summary,
+        "prompts": rows,
+    }
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    print("summary:")
+    for key, value in summary.items():
+        print(f"  {key}={value}")
+    print(f"wrote JSON report to {output_path}")
+
+    releaser = getattr(model, "release", None)
+    if callable(releaser):
+        releaser()
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    cwd = Path.cwd()
+    before = {
+        path.name
+        for path in list(cwd.glob("submission.csv")) + list(cwd.glob("submission.parquet"))
+    }
+    run_stress_test(args)
+    after = {
+        path.name
+        for path in list(cwd.glob("submission.csv")) + list(cwd.glob("submission.parquet"))
+    }
+    created = after - before
+    if created:
+        raise SystemExit(f"stress test unexpectedly created submission files: {sorted(created)}")
+    kaggle_working = Path("/kaggle/working")
+    if kaggle_working.is_dir():
+        leaked = [
+            name
+            for name in FORBIDDEN_SUBMISSION_NAMES
+            if (kaggle_working / name).exists()
+        ]
+        if leaked:
+            raise SystemExit(f"stress test unexpectedly created {leaked} under /kaggle/working")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

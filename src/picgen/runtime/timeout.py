@@ -32,6 +32,7 @@ def run_with_timeout_status(
     # shutdown(wait=True), which keeps the caller blocked until the worker finishes
     # even after future.result(timeout=...) has already raised.
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="picgen-timeout")
+    future = None
     try:
         future = executor.submit(fn)
         try:
@@ -47,7 +48,12 @@ def run_with_timeout_status(
             LOGGER.exception("callable raised; returning fallback")
             return fallback, TIMEOUT_STATUS_ERROR
     finally:
-        executor.shutdown(wait=False, cancel_futures=True)
+        # Successful and failed workers have already finished; wait so the
+        # non-daemon pool thread is reaped before the next predict() call.
+        # Timed-out workers are still running, so wait=False keeps the caller
+        # from blocking past the deadline.
+        worker_done = future is not None and future.done()
+        executor.shutdown(wait=worker_done, cancel_futures=True)
 
 
 def run_with_timeout(fn: Callable[[], T], timeout_seconds: float, fallback: T) -> tuple[T, bool]:

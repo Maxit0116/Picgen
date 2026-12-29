@@ -66,26 +66,51 @@ def diffusion_available(weights_dir: str | None = None) -> bool:
     return find_local_model_dir(resolve_weights_dir(weights_dir)) is not None
 
 
+def _malloc_trim() -> None:
+    """Return unused glibc heap pages to the OS after a long predict loop."""
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("libc.so.6")
+        trim = getattr(libc, "malloc_trim", None)
+        if callable(trim):
+            trim(0)
+    except Exception:
+        LOGGER.debug("malloc_trim skipped", exc_info=True)
+
+
 def release_accelerator_memory() -> None:
     """Drop Python garbage and empty the CUDA cache when a GPU is present."""
     gc.collect()
     try:
         import torch
     except ImportError:
+        _malloc_trim()
         return
     cuda = getattr(torch, "cuda", None)
-    if cuda is None:
-        return
-    try:
-        if cuda.is_available():
-            empty_cache = getattr(cuda, "empty_cache", None)
-            if callable(empty_cache):
-                empty_cache()
-            ipc_collect = getattr(cuda, "ipc_collect", None)
-            if callable(ipc_collect):
-                ipc_collect()
-    except Exception:
-        LOGGER.debug("CUDA cache cleanup failed", exc_info=True)
+    if cuda is not None:
+        try:
+            if cuda.is_available():
+                empty_cache = getattr(cuda, "empty_cache", None)
+                if callable(empty_cache):
+                    empty_cache()
+                ipc_collect = getattr(cuda, "ipc_collect", None)
+                if callable(ipc_collect):
+                    ipc_collect()
+        except Exception:
+            LOGGER.debug("CUDA cache cleanup failed", exc_info=True)
+    _malloc_trim()
+
+
+def _coerce_description(description: Any) -> str:
+    """Normalize Kaggle / pandas prompt values to a plain string."""
+    if description is None:
+        return ""
+    if isinstance(description, bytes):
+        return description.decode("utf-8", errors="replace")
+    if isinstance(description, str):
+        return description
+    return str(description)
 
 
 def _unwrap_backend(backend: Any) -> Any:
@@ -147,6 +172,11 @@ class _VtracerDiffusionAdapter:
         cancel = getattr(self._inner, "cancel_generation", None)
         if callable(cancel):
             cancel()
+
+    def clear_prompt_state(self) -> None:
+        clearer = getattr(self._inner, "clear_prompt_state", None)
+        if callable(clearer):
+            clearer()
 
     def best_completed_svg(self, run_id: Any | None = None) -> str | None:
         getter = getattr(self._inner, "best_completed_svg", None)
@@ -231,6 +261,11 @@ class _HybridLLMSVGAdapter:
         cancel = getattr(self._inner, "cancel_generation", None)
         if callable(cancel):
             cancel()
+
+    def clear_prompt_state(self) -> None:
+        clearer = getattr(self._inner, "clear_prompt_state", None)
+        if callable(clearer):
+            clearer()
 
     def best_completed_svg(self, run_id: Any | None = None) -> str | None:
         getter = getattr(self._inner, "best_completed_svg", None)
@@ -520,70 +555,117 @@ class Model:
 
     def predict(self, description: str, questions: list[dict[str, Any]] | None = None) -> str:
         started = time.perf_counter()
-        prompt = "" if description is None else str(description)
+        prompt = _coerce_description(description)
         active_questions = self.questions if questions is None else questions
         fallback = False
         fallback_reason = ""
         self.last_fallback = False
         self.last_fallback_reason = ""
         self.last_hybrid = None
+        svg = DEFAULT_SVG
 
         run_id = f"predict-{time.time_ns()}"
         self._begin_backend_run(run_id)
 
         def _run() -> str:
-            svg = self._call_backend(prompt, active_questions)
-            return ensure_valid_svg(svg)
+            generated = self._call_backend(prompt, active_questions)
+            return ensure_valid_svg(generated)
 
         try:
-            if self.paligemma_rerank:
-                # Cold-load PaliGemma 2 10B outside the per-item timer. The
-                # singleton is reused by later generate() / Stage 2 scoring.
-                self.preload_reranker()
-            svg, status = run_with_timeout_status(_run, self.timeout_seconds, DEFAULT_SVG)
-            if status != TIMEOUT_STATUS_OK:
-                fallback = True
-                self._cancel_backend()
-                recovered = self._best_completed_svg(run_id)
-                timed_out = status == TIMEOUT_STATUS_TIMEOUT
-                if recovered is not None:
-                    svg = recovered
-                    fallback_reason = (
-                        "timeout_kept_best_candidate" if timed_out else "error_kept_best_candidate"
-                    )
-                    LOGGER.warning(
-                        "predict fallback: using best completed candidate after %s",
-                        "timeout" if timed_out else "error",
-                    )
-                else:
+            try:
+                if self.paligemma_rerank:
+                    # Cold-load PaliGemma 2 10B outside the per-item timer. The
+                    # singleton is reused by later generate() / Stage 2 scoring.
+                    self.preload_reranker()
+                svg, status = run_with_timeout_status(_run, self.timeout_seconds, DEFAULT_SVG)
+                if status != TIMEOUT_STATUS_OK:
+                    fallback = True
+                    self._cancel_backend()
+                    recovered = self._best_completed_svg(run_id)
+                    timed_out = status == TIMEOUT_STATUS_TIMEOUT
+                    if recovered is not None:
+                        svg = recovered
+                        fallback_reason = (
+                            "timeout_kept_best_candidate" if timed_out else "error_kept_best_candidate"
+                        )
+                        LOGGER.warning(
+                            "predict fallback: using best completed candidate after %s",
+                            "timeout" if timed_out else "error",
+                        )
+                    else:
+                        svg = DEFAULT_SVG
+                        fallback_reason = "timeout" if timed_out else "error"
+                        LOGGER.warning(
+                            "predict fallback: no completed legal candidate; returning DEFAULT_SVG"
+                        )
+                if not isinstance(svg, str) or not svg:
+                    fallback = True
+                    fallback_reason = fallback_reason or "non_str_svg"
                     svg = DEFAULT_SVG
-                    fallback_reason = "timeout" if timed_out else "error"
-                    LOGGER.warning(
-                        "predict fallback: no completed legal candidate; returning DEFAULT_SVG"
-                    )
-            svg = ensure_valid_svg(svg)
-        except Exception:
-            fallback = True
-            fallback_reason = "predict_exception"
-            LOGGER.exception("predict raised unexpectedly; returning DEFAULT_SVG")
-            svg = DEFAULT_SVG
+                svg = ensure_valid_svg(svg)
+            except Exception:
+                fallback = True
+                fallback_reason = "predict_exception"
+                LOGGER.exception("predict raised unexpectedly; returning DEFAULT_SVG")
+                svg = DEFAULT_SVG
 
-        kept_best = fallback_reason in {
-            "timeout_kept_best_candidate",
-            "error_kept_best_candidate",
-        }
-        self.last_fallback = bool((fallback and not kept_best) or svg == DEFAULT_SVG)
-        self.last_fallback_reason = fallback_reason or ("default_svg" if svg == DEFAULT_SVG else "ok")
-        elapsed = time.perf_counter() - started
-        LOGGER.info(
-            "predict backend=%s bytes=%s fallback=%s reason=%s elapsed=%.3fs",
-            self.backend_name,
-            len(svg.encode("utf-8")),
-            self.last_fallback,
-            self.last_fallback_reason,
-            elapsed,
-        )
-        return svg
+            kept_best = fallback_reason in {
+                "timeout_kept_best_candidate",
+                "error_kept_best_candidate",
+            }
+            self.last_fallback = bool((fallback and not kept_best) or svg == DEFAULT_SVG)
+            self.last_fallback_reason = fallback_reason or ("default_svg" if svg == DEFAULT_SVG else "ok")
+            elapsed = time.perf_counter() - started
+            LOGGER.info(
+                "predict backend=%s bytes=%s fallback=%s reason=%s elapsed=%.3fs",
+                self.backend_name,
+                len(svg.encode("utf-8")),
+                self.last_fallback,
+                self.last_fallback_reason,
+                elapsed,
+            )
+            return svg
+        finally:
+            # Always drop per-prompt tensors / rasters, including timeout and
+            # fallback paths, even when paligemma_rerank is disabled.
+            self._cleanup_after_predict()
+
+    def _cleanup_after_predict(self) -> None:
+        """Release per-prompt caches without unloading resident model weights."""
+        try:
+            self._clear_backend_prompt_state()
+        except Exception:
+            LOGGER.debug("failed to clear backend prompt state", exc_info=True)
+        try:
+            from picgen.eval.aesthetic import clear_text_feature_cache
+
+            clear_text_feature_cache()
+        except Exception:
+            LOGGER.debug("failed to clear CLIP text feature cache", exc_info=True)
+        try:
+            release_accelerator_memory()
+        except Exception:
+            LOGGER.debug("per-prompt accelerator cleanup failed", exc_info=True)
+
+    def _clear_backend_prompt_state(self) -> None:
+        targets = [self._backend]
+        inner = _unwrap_backend(self._backend)
+        if inner is not self._backend:
+            targets.append(inner)
+        for target in targets:
+            clearer = getattr(target, "clear_prompt_state", None)
+            if callable(clearer):
+                try:
+                    clearer()
+                    continue
+                except Exception:
+                    LOGGER.debug("failed to clear prompt state on %s", type(target).__name__, exc_info=True)
+            reset = getattr(target, "_reset_completed", None)
+            if callable(reset):
+                try:
+                    reset()
+                except Exception:
+                    LOGGER.debug("failed to reset completed candidates", exc_info=True)
 
     def release(self) -> None:
         """Free diffusion / LLM weights and cached accelerator memory."""

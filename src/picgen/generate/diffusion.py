@@ -653,7 +653,15 @@ class DiffusionBackend:
                 image = result.images[0]
                 if not isinstance(image, PILImage.Image):
                     image = PILImage.fromarray(image)
-                images.append(image.convert("RGB"))
+                rgb = image.convert("RGB")
+                if rgb is not image:
+                    closer = getattr(image, "close", None)
+                    if callable(closer):
+                        try:
+                            closer()
+                        except Exception:
+                            LOGGER.debug("failed to close diffusion raster", exc_info=True)
+                images.append(rgb)
                 del result
         except Exception:
             cleanup_cuda_memory(self._torch)

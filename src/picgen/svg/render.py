@@ -33,7 +33,9 @@ def svg_to_png(
     validate: bool = True,
 ) -> Image.Image:
     png_bytes = svg_to_png_bytes(svg_code, width=width, height=height, validate=validate)
-    image = Image.open(BytesIO(png_bytes)).convert("RGB")
+    with Image.open(BytesIO(png_bytes)) as opened:
+        opened.load()
+        image = opened.convert("RGB")
     if output_path is not None:
         path = Path(output_path)
         path.parent.mkdir(parents=True, exist_ok=True)
